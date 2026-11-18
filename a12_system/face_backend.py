@@ -30,6 +30,12 @@ DEFAULT_COSINE_THRESHOLD = 0.363
 # false STRANGER outcomes that exhaust the check budget before arrival.
 DEFAULT_MIN_FACE_SIZE = 40
 
+# YuNet is run on a copy whose longer side is at most this many pixels; the aligned
+# crop that feeds the embedding is still cut from the ORIGINAL frame. A higher
+# camera resolution therefore adds detail to the embedding without making every
+# detection cost 4x as much (YuNet time grows with image area). 0 = no downscale.
+DEFAULT_DETECT_MAX_SIDE = 640
+
 # Below this a crop cannot contain a face worth embedding, and running the
 # detector on it only costs time.
 _MIN_FRAME_PIXELS = 32
@@ -109,8 +115,10 @@ class SFaceBackend:
         threshold: float = DEFAULT_COSINE_THRESHOLD,
         enhance_contrast: bool = True,
         min_face_size: int = DEFAULT_MIN_FACE_SIZE,
+        detect_max_side: int = DEFAULT_DETECT_MAX_SIDE,
     ):
         self.detector = detector
+        self.detect_max_side = max(0, int(detect_max_side))
         self.recognizer = recognizer
         self.threshold = float(threshold)
         self.enhance_contrast = bool(enhance_contrast)
@@ -125,6 +133,7 @@ class SFaceBackend:
         score_threshold: float = 0.6,
         enhance_contrast: bool = True,
         min_face_size: int = DEFAULT_MIN_FACE_SIZE,
+        detect_max_side: int = DEFAULT_DETECT_MAX_SIDE,
     ) -> "SFaceBackend":
         import cv2
 
@@ -136,7 +145,17 @@ class SFaceBackend:
             threshold,
             enhance_contrast=enhance_contrast,
             min_face_size=min_face_size,
+            detect_max_side=detect_max_side,
         )
+
+    @staticmethod
+    def _enhance(image: np.ndarray) -> np.ndarray:
+        """CLAHE on the luminance channel, for dim or flat scenes."""
+        import cv2
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+        lum, a_chan, b_chan = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        return cv2.cvtColor(cv2.merge((clahe.apply(lum), a_chan, b_chan)), cv2.COLOR_LAB2BGR)
 
     def embed(self, frame: np.ndarray) -> list:
         """Every face found in this frame, as a 128-d SFace feature."""
@@ -156,25 +175,38 @@ class SFaceBackend:
             return []
 
         try:
+            # Detect on a downscaled copy when the frame is large (see
+            # DEFAULT_DETECT_MAX_SIDE); `scale` maps detector coordinates back to the
+            # original, which is what alignment and the callers use.
+            detect_frame = frame
+            scale = 1.0
+            longest = max(height, width)
+            if self.detect_max_side and longest > self.detect_max_side:
+                import cv2
+                scale = longest / float(self.detect_max_side)
+                small_w = max(1, int(round(width / scale)))
+                small_h = max(1, int(round(height / scale)))
+                detect_frame = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA)
+            det_h, det_w = detect_frame.shape[:2]
             # YuNet silently returns nothing when the configured input size does
             # not match the image, and the crop size varies with the person box.
-            self.detector.setInputSize((width, height))
-            _, faces = self.detector.detect(frame)
-            active_frame = frame
+            self.detector.setInputSize((det_w, det_h))
+            _, faces = self.detector.detect(detect_frame)
+            retried = False
             if (faces is None or len(faces) == 0) and self.enhance_contrast and frame.ndim == 3 and frame.shape[2] == 3:
                 try:
-                    import cv2
-                    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-                    lum, a_chan, b_chan = cv2.split(lab)
-                    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-                    enhanced = cv2.cvtColor(
-                        cv2.merge((clahe.apply(lum), a_chan, b_chan)), cv2.COLOR_LAB2BGR
-                    )
-                    _, faces = self.detector.detect(enhanced)
-                    if faces is not None and len(faces) > 0:
-                        active_frame = enhanced
+                    enhanced_small = self._enhance(detect_frame)
+                    _, faces = self.detector.detect(enhanced_small)
+                    retried = faces is not None and len(faces) > 0
                 except Exception:
                     pass
+            if faces is not None and len(faces) > 0 and scale != 1.0:
+                faces = np.array(faces, dtype=np.float32, copy=True)
+                faces[:, :14] *= scale
+            # The contrast-enhanced image only helped the detector find the face;
+            # align from an enhanced original too, as before, but only now that it
+            # is known to be needed.
+            active_frame = self._enhance(frame) if retried else frame
             if faces is None or len(faces) == 0:
                 return []
 

@@ -560,3 +560,102 @@ def test_the_sequence_number_is_optional():
     """Callers that do not care keep the old shape."""
     name = debug_crop_name(1757700000.0, FR(FaceOutcome.NO_FACE))
     assert name.endswith(".jpg") and "no_face" in name
+
+
+# --- detect small, embed at full resolution --------------------------------
+# A higher camera resolution must reach the embedding as detail, but it must not
+# cost 4x the YuNet time: detection runs on a downscaled copy and the aligned
+# crop is cut from the original.
+
+
+class _RecordingDetector:
+    def __init__(self, faces_fn):
+        self.faces_fn = faces_fn
+        self.sizes = []
+        self.images = []
+
+    def setInputSize(self, size):
+        self.sizes.append(size)
+
+    def detect(self, image):
+        self.images.append(image.shape[:2])
+        return 1, self.faces_fn(image)
+
+
+class _RecordingRecognizer(_FakeRecognizer):
+    def __init__(self):
+        super().__init__()
+        self.align_calls = []
+
+    def alignCrop(self, image, face):
+        self.align_calls.append((image.shape[:2], np.array(face, copy=True)))
+        return image
+
+    def feature(self, aligned):
+        return self._feature.reshape(1, -1)
+
+
+def _face_row(x, y, w, h):
+    row = np.zeros(15, dtype=np.float32)
+    row[:4] = (x, y, w, h)
+    row[4:14] = np.arange(4, 14) * 10.0   # landmark x/y pairs
+    row[14] = 0.9
+    return row
+
+
+def test_a_large_frame_is_detected_on_a_downscaled_copy_and_aligned_at_full_size():
+    det = _RecordingDetector(lambda img: np.array([_face_row(100, 50, 60, 60)]))
+    rec = _RecordingRecognizer()
+    backend = SFaceBackend(det, rec, detect_max_side=640)
+    frame = _frame(h=1536, w=2048)                       # QXGA
+    pairs = backend.detect_and_embed(frame)
+
+    assert len(pairs) == 1
+    assert det.sizes == [(640, 480)], "detector was not run on the 640-wide copy"
+    assert det.images == [(480, 640)]
+    shape, row = rec.align_calls[0]
+    assert shape == (1536, 2048), "alignment must use the full-resolution frame"
+    scale = 2048 / 640
+    assert np.allclose(row[:4], np.array([100, 50, 60, 60]) * scale)
+    assert np.allclose(row[4:14], np.arange(4, 14) * 10.0 * scale), "landmarks must be scaled back too"
+    assert np.allclose(pairs[0][0][:4], row[:4]), "callers receive full-resolution coordinates"
+
+
+def test_min_face_size_is_judged_in_full_resolution_pixels():
+    # 20 px on the 640-wide copy is 64 px in the 2048-wide original.
+    det = _RecordingDetector(lambda img: np.array([_face_row(10, 10, 20, 20)]))
+    backend = SFaceBackend(det, _RecordingRecognizer(), min_face_size=50, detect_max_side=640)
+    assert len(backend.detect_and_embed(_frame(h=1536, w=2048))) == 1
+    strict = SFaceBackend(det, _RecordingRecognizer(), min_face_size=80, detect_max_side=640)
+    assert strict.detect_and_embed(_frame(h=1536, w=2048)) == []
+
+
+def test_a_frame_within_the_limit_is_left_alone():
+    det = _RecordingDetector(lambda img: np.array([_face_row(10, 10, 90, 90)]))
+    rec = _RecordingRecognizer()
+    backend = SFaceBackend(det, rec, detect_max_side=640)
+    backend.detect_and_embed(_frame(h=480, w=640))
+    assert det.sizes == [(640, 480)]
+    assert np.allclose(rec.align_calls[0][1][:4], [10, 10, 90, 90])
+
+
+def test_detect_max_side_zero_disables_the_downscale():
+    det = _RecordingDetector(lambda img: np.array([_face_row(10, 10, 90, 90)]))
+    backend = SFaceBackend(det, _RecordingRecognizer(), detect_max_side=0)
+    backend.detect_and_embed(_frame(h=1536, w=2048))
+    assert det.sizes == [(2048, 1536)]
+
+
+def test_contrast_retry_on_a_large_frame_still_aligns_at_full_size():
+    calls = []
+
+    def faces(img):
+        calls.append(img.shape[:2])
+        return None if len(calls) == 1 else np.array([_face_row(100, 50, 60, 60)])
+
+    det = _RecordingDetector(faces)
+    rec = _RecordingRecognizer()
+    backend = SFaceBackend(det, rec, detect_max_side=640)
+    assert len(backend.detect_and_embed(_frame(h=1536, w=2048))) == 1
+    assert calls == [(480, 640), (480, 640)]
+    assert rec.align_calls[0][0] == (1536, 2048)

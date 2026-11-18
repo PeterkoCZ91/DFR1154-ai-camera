@@ -93,6 +93,10 @@ DEFAULT_CONFIG = {
         "min_face_size": 40,
     },
     # Opening the door from a face verdict. Off, and when switched on it starts
+        # Longest side of the copy YuNet runs on; the embedding is still aligned from
+        # the full-resolution frame. Keeps a QXGA camera from costing 13x the detection
+        # time (measured 332 ms vs 26 ms in the container). 0 = detect at full size.
+        "detect_max_side": 640,
     # as a dry run: it logs and messages what it WOULD have done, so the score
     # threshold can be fitted to this camera before anything actually moves.
     "face_unlock": {
@@ -467,6 +471,7 @@ ENV_OVERRIDES = [
     ("FACE_DEBUG_CROP_DIR", "face_recognition.debug_crop_dir", str),
     ("FACE_SHADOW_ARCFACE_MODEL", "face_recognition.shadow_arcface_model", str),
     ("FACE_SHADOW_ARCFACE_GALLERY", "face_recognition.shadow_arcface_gallery", str),
+    ("FACE_DETECT_MAX_SIDE", "face_recognition.detect_max_side", _parse_int),
     ("FACE_DEBUG_CROP_LIMIT", "face_recognition.debug_crop_limit", _parse_int),
     ("FACE_UNLOCK_ENABLED", "face_unlock.enabled", _parse_bool),
     ("FACE_UNLOCK_DRY_RUN", "face_unlock.dry_run", _parse_bool),

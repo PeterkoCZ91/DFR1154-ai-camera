@@ -273,6 +273,7 @@ def test_face_recognition_config():
     assert face_cfg["max_checks_per_episode"] == 20
     assert face_cfg["max_attempts_per_episode"] == 30
     assert face_cfg["min_face_size"] == 40
+    assert face_cfg["detect_max_side"] == 640
 
     old_checks = os.environ.get("FACE_MAX_CHECKS_PER_EPISODE")
     old_attempts = os.environ.get("FACE_MAX_ATTEMPTS_PER_EPISODE")
@@ -281,16 +282,19 @@ def test_face_recognition_config():
         os.environ["FACE_MAX_CHECKS_PER_EPISODE"] = "25"
         os.environ["FACE_MAX_ATTEMPTS_PER_EPISODE"] = "40"
         os.environ["FACE_MIN_FACE_SIZE"] = "50"
+        os.environ["FACE_DETECT_MAX_SIDE"] = "800"
         with tempfile.TemporaryDirectory() as tmpdir:
             config = load_config(tmpdir)
         assert config["face_recognition"]["max_checks_per_episode"] == 25
         assert config["face_recognition"]["max_attempts_per_episode"] == 40
         assert config["face_recognition"]["min_face_size"] == 50
+        assert config["face_recognition"]["detect_max_side"] == 800
     finally:
         for k, v in [
             ("FACE_MAX_CHECKS_PER_EPISODE", old_checks),
             ("FACE_MAX_ATTEMPTS_PER_EPISODE", old_attempts),
             ("FACE_MIN_FACE_SIZE", old_min_size),
+            ("FACE_DETECT_MAX_SIDE", None),
         ]:
             if v is None:
                 os.environ.pop(k, None)

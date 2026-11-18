@@ -13,6 +13,7 @@ import numpy as np
 from . import scorer_client
 from .face_backend import (
     DEFAULT_COSINE_THRESHOLD,
+    DEFAULT_DETECT_MAX_SIDE,
     DEFAULT_MIN_FACE_SIZE,
     SFACE_BACKEND,
     SFaceBackend,
@@ -162,6 +163,7 @@ class Detector:
                 self.face_cosine_threshold,
                 float(cfg.get("detector_score_threshold", 0.6)),
                 min_face_size=min_face_size,
+                detect_max_side=int(cfg.get("detect_max_side", DEFAULT_DETECT_MAX_SIDE)),
             )
         except Exception as e:
             logging.error(f"SFace backend init failed: {e}")
