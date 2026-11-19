@@ -82,6 +82,8 @@ DEFAULT_CONFIG = {
         # Stop the burst after this many consecutive no_face checks, but only
         # once the occurrence is decided or no face was ever seen. 0 = off.
         "no_face_stop_after": 8,
+        # ...but while nobody was ever seen, keep one probe every N s (0 = off).
+        "no_face_probe_seconds": 2.0,
         "min_check_interval_seconds": 0.5,
         # YOLO person boxes clip the crown; a face detector needs the head.
         "person_box_margin": 0.25,
@@ -91,12 +93,12 @@ DEFAULT_CONFIG = {
         # Quiet time after which the next person starts a fresh episode.
         "episode_gap_seconds": 30.0,
         "min_face_size": 40,
-    },
-    # Opening the door from a face verdict. Off, and when switched on it starts
         # Longest side of the copy YuNet runs on; the embedding is still aligned from
         # the full-resolution frame. Keeps a QXGA camera from costing 13x the detection
         # time (measured 332 ms vs 26 ms in the container). 0 = detect at full size.
         "detect_max_side": 640,
+    },
+    # Opening the door from a face verdict. Off, and when switched on it starts
     # as a dry run: it logs and messages what it WOULD have done, so the score
     # threshold can be fitted to this camera before anything actually moves.
     "face_unlock": {
@@ -458,6 +460,7 @@ ENV_OVERRIDES = [
     ("FACE_REQUIRE_PIR_WINDOW", "face_recognition.require_pir_window", _parse_bool),
     ("FACE_MAX_CHECKS_PER_EPISODE", "face_recognition.max_checks_per_episode", _parse_int),
     ("FACE_NO_FACE_STOP_AFTER", "face_recognition.no_face_stop_after", _parse_int),
+    ("FACE_NO_FACE_PROBE_SECONDS", "face_recognition.no_face_probe_seconds", _parse_float),
     ("FACE_MAX_ATTEMPTS_PER_EPISODE", "face_recognition.max_attempts_per_episode", _parse_int),
     ("FACE_MIN_CHECK_INTERVAL_SECONDS", "face_recognition.min_check_interval_seconds", _parse_float),
     ("FACE_PERSON_BOX_MARGIN", "face_recognition.person_box_margin", _parse_float),
@@ -468,10 +471,10 @@ ENV_OVERRIDES = [
     ("FACE_COSINE_THRESHOLD", "face_recognition.cosine_threshold", _parse_float),
     ("FACE_DETECTOR_SCORE_THRESHOLD", "face_recognition.detector_score_threshold", _parse_float),
     ("FACE_MIN_FACE_SIZE", "face_recognition.min_face_size", _parse_int),
+    ("FACE_DETECT_MAX_SIDE", "face_recognition.detect_max_side", _parse_int),
     ("FACE_DEBUG_CROP_DIR", "face_recognition.debug_crop_dir", str),
     ("FACE_SHADOW_ARCFACE_MODEL", "face_recognition.shadow_arcface_model", str),
     ("FACE_SHADOW_ARCFACE_GALLERY", "face_recognition.shadow_arcface_gallery", str),
-    ("FACE_DETECT_MAX_SIDE", "face_recognition.detect_max_side", _parse_int),
     ("FACE_DEBUG_CROP_LIMIT", "face_recognition.debug_crop_limit", _parse_int),
     ("FACE_UNLOCK_ENABLED", "face_unlock.enabled", _parse_bool),
     ("FACE_UNLOCK_DRY_RUN", "face_unlock.dry_run", _parse_bool),

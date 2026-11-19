@@ -835,3 +835,68 @@ def test_config_wires_no_face_stop_after():
     p = _pipeline(_StubDetector([]), face_cfg={"no_face_stop_after": 3})
     assert p._face_no_face_stop_after == 3
     assert _pipeline(_StubDetector([]))._face_no_face_stop_after == 8
+
+
+def _clock(monkeypatch, start=1_000_000.0):
+    """Drive pipeline.time.time() by hand; returns a setter."""
+    import a12_system.pipeline as pipeline_mod
+
+    now = {"t": start}
+    monkeypatch.setattr(pipeline_mod.time, "time", lambda: now["t"])
+
+    def advance(seconds):
+        now["t"] += seconds
+
+    return advance
+
+
+def test_a_stopped_empty_burst_still_probes_while_somebody_stands_there(monkeypatch):
+    # 2026-11-14 17:44: eight no_face while the resident walked up, then the
+    # checks stopped and nothing ran for 30 s (until the episode gap expired),
+    # although YOLO saw the person at 0.93 the whole time and the face had
+    # turned to the camera. A periodic probe would have caught it in ~2 s.
+    advance = _clock(monkeypatch)
+    det = _StubDetector([NO_FACE] * 5 + [RESIDENT, RESIDENT])
+    p = _pipeline(det, _face_no_face_stop_after=5, _face_max_checks=50, _face_max_attempts=50)
+    for _ in range(5):
+        p._face_verdict(_frame())
+        advance(0.5)
+    assert len(det.calls) == 5
+    for _ in range(3):  # stopped: 1.5 s of frames, no checks
+        p._face_verdict(_frame())
+        advance(0.5)
+    assert len(det.calls) == 5
+    advance(1.0)  # probe interval elapsed
+    p._face_verdict(_frame())
+    assert len(det.calls) == 6, "no probe while the person is still in the doorway"
+    advance(0.5)
+    verdict = p._face_verdict(_frame())  # a face resets the run: burst resumes
+    assert len(det.calls) == 7
+    assert verdict.is_resident
+
+
+def test_no_probe_once_the_lock_was_handled(monkeypatch):
+    advance = _clock(monkeypatch)
+    det = _StubDetector([RESIDENT] + [NO_FACE] * 30)
+    p = _pipeline(det, _face_no_face_stop_after=5, _face_max_checks=50, _face_max_attempts=50)
+    p._face_verdict(_frame())
+    p._last_face_unlock_at = p._face_episode.started_at + 1.0
+    for _ in range(40):
+        advance(0.5)
+        p._face_verdict(_frame())
+    assert len(det.calls) == 1 + 5
+
+
+def test_probe_interval_is_configurable_and_zero_disables_it(monkeypatch):
+    assert _pipeline(_StubDetector([]))._face_no_face_probe_seconds == 2.0
+    advance = _clock(monkeypatch)
+    det = _StubDetector([NO_FACE] * 30)
+    p = _pipeline(det, face_cfg={"no_face_probe_seconds": 0}, _face_no_face_stop_after=5,
+                  _face_max_checks=50, _face_max_attempts=50)
+    for _ in range(5):
+        p._face_verdict(_frame())
+        advance(0.5)
+    for _ in range(5):  # 5 s apart, still inside the 30 s episode gap
+        advance(5.0)
+        p._face_verdict(_frame())
+    assert len(det.calls) == 5

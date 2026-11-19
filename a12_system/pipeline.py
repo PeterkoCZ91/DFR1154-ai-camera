@@ -2099,6 +2099,13 @@ class DetectionPipeline:
         )
         # Consecutive no_face checks after which the burst stops (0 = never).
         self._face_no_face_stop_after = max(0, int(face_cfg.get("no_face_stop_after", 8)))
+        # A burst stopped because no face was ever seen still probes once every
+        # this many seconds while the person is in the window (0 = never). On
+        # 2026-11-14 a resident walked up, the face only turned to the camera
+        # after eight no_face, and nothing was checked for the next 30 s.
+        self._face_no_face_probe_seconds = max(
+            0.0, float(face_cfg.get("no_face_probe_seconds", 2.0))
+        )
         self._face_min_check_interval = max(
             0.0, float(face_cfg.get("min_check_interval_seconds", 0.5))
         )
@@ -2215,12 +2222,17 @@ class DetectionPipeline:
         """Spend at most one face check on this frame, then answer for the episode."""
         return self._face_check(frame)[0]
 
-    def _face_burst_is_pointless(self, episode) -> bool:
+    def _face_burst_is_pointless(self, episode, now: "float | None" = None) -> bool:
         """Stop the burst after a run of empty checks, but never before a decision.
 
         After the person has passed (resident confirmed, or the lock already
         handled in this episode) or when no face was ever seen, a long run of
         no_face only wastes CPU. With a face seen and nothing decided, keep going.
+
+        "No face seen yet" is not "nobody there": somebody walking up shows the
+        top of the head first. So that stop is only a slowdown — one probe every
+        `no_face_probe_seconds`; the first probe that finds a face resets the run
+        and the burst resumes. Once the occurrence is handled, it is a real stop.
         """
         stop_after = getattr(self, "_face_no_face_stop_after", 0)
         if stop_after <= 0 or episode.consecutive_no_face < stop_after:
@@ -2229,6 +2241,11 @@ class DetectionPipeline:
         unlocked = started is not None and getattr(self, "_last_face_unlock_at", 0.0) >= started
         handled = unlocked or episode.verdict().is_resident
         stop = episode.should_stop_on_no_face(stop_after, handled)
+        if stop and not handled:
+            probe = getattr(self, "_face_no_face_probe_seconds", 0.0)
+            now = time.time() if now is None else now
+            if probe > 0 and now - self._last_face_check_at >= probe:
+                return False
         if stop and getattr(self, "_face_stop_logged", None) is not episode:
             self._face_stop_logged = episode
             logging.info(
@@ -2252,7 +2269,7 @@ class DetectionPipeline:
         episode = self._current_face_episode(now)
         check = None
         attempts, usable = self._face_budget_used(now, episode)
-        if attempts < self._face_max_attempts and not self._face_burst_is_pointless(episode) and should_run_face_check(
+        if attempts < self._face_max_attempts and not self._face_burst_is_pointless(episode, now) and should_run_face_check(
             enabled=True,
             pir_window_active=self._pir_window_active(now),
             require_pir_window=self._face_require_pir_window,
