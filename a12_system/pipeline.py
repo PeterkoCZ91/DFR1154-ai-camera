@@ -246,6 +246,31 @@ def box_iou(first, second) -> float | None:
     return intersection / union if union > 0 else 0.0
 
 
+def _send_opening_notice_async(notifier, log_prefix, text, media_path):
+    """Send the "door opened" Telegram on its own thread.
+
+    The door is already open when this runs; the photo upload took 18 s on
+    2026-11-19 (behind clip encoding) and must not hold the door lock or the
+    unlock worker. The thread also removes the temporary unlock photo.
+    """
+
+    def run():
+        try:
+            delivered = notifier.send_telegram(
+                text, media_path=media_path, bypass_cooldown=True, critical=True,
+            )
+            if not delivered:
+                logging.warning(f"{log_prefix} Face opening notification was not delivered")
+        finally:
+            if media_path and os.path.basename(media_path).startswith("unlock_"):
+                try:
+                    os.remove(media_path)
+                except OSError:
+                    pass
+
+    threading.Thread(target=run, name="unlock-notice", daemon=True).start()
+
+
 class DetectionPipeline:
     """Orchestrates motion detection, YOLO inference, sensor fusion, and notifications."""
 
@@ -569,11 +594,11 @@ class DetectionPipeline:
             if not manual and meanwhile is not None and meanwhile(name):
                 return
             logging.info(f"{self.log_prefix} Nuki opening timing: log check took {time.time() - started:.1f}s")
-            self._nuki_unlock_report(name, faces, media_path, manual)
+            handed_off = self._nuki_unlock_report(name, faces, media_path, manual)
             logging.info(f"{self.log_prefix} Nuki opening timing: whole opening took {time.time() - started:.1f}s")
         finally:
             self._door_busy.release()
-            if media_path and os.path.basename(media_path).startswith("unlock_"):
+            if media_path and os.path.basename(media_path).startswith("unlock_") and not handed_off:
                 try:
                     os.remove(media_path)
                 except OSError:
@@ -639,11 +664,12 @@ class DetectionPipeline:
                 text = "Face recognised: {}. Latch opening confirmed ({} faces in view).".format(name, faces)
             else:
                 text = "Face recognised: {}. Latch opening confirmed.".format(name)
-            delivered = self.notifier.send_telegram(
-                text, media_path=media_path, bypass_cooldown=True, critical=True,
-            )
-            if not delivered:
-                logging.warning(f"{self.log_prefix} Face opening notification was not delivered")
+            # The door is already open: the photo upload (it took 18 s on
+            # 2026-11-19, behind clip encoding) must not hold the door lock or
+            # this worker. The upload runs on its own thread, which then also
+            # removes the temporary unlock photo.
+            _send_opening_notice_async(self.notifier, self.log_prefix, text, media_path)
+            return True
         else:
             # Never report an unlock that HA did not confirm: an expired token
             # or a dead Nuki bridge looks like success to a fire-and-forget POST.

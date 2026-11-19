@@ -370,6 +370,11 @@ def test_confirmed_opening_notifies_with_name_and_captured_photo(monkeypatch):
         _allow_face_unlock_retry=lambda: None,
         **_own_commands(),
     )
+    monkeypatch.setattr(
+        pipeline, "_send_opening_notice_async",
+        lambda notifier, prefix, text, media_path: notifier.send_telegram(
+            text, media_path=media_path, bypass_cooldown=True, critical=True),
+    )
     monkeypatch.setattr(pipeline, "ha_unlock", lambda *args, **kw: (True, "opening"))
     pipeline.DetectionPipeline._nuki_unlock_report(fake, "alice", 1, "/data/face_debug/match.jpg")
     assert len(events) == 1 and events[0][:2] == ("unlock", "alice")
@@ -426,6 +431,12 @@ def test_manual_opening_sends_no_stale_face_photo(monkeypatch):
     pipeline.DetectionPipeline._trigger_nuki_unlock(fake, "Telegram Admin", manual=True)
     assert jobs[0]["args"] == ("Telegram Admin", None, None, True)
 
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        pipeline, "_send_opening_notice_async",
+        lambda notifier, prefix, text, media_path: notifier.send_telegram(
+            text, media_path=media_path, bypass_cooldown=True, critical=True),
+    )
     sent = []
     worker = SimpleNamespace(
         ha_url="http://ha", ha_token="test", nuki_entity_id="lock.x", log_prefix="[t]",
