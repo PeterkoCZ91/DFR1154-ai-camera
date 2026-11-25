@@ -281,6 +281,11 @@ cd a12_system
 
 Decision audit rows are retained locally for 30 days by default. Set `DECISION_AUDIT_RETENTION_DAYS=0` to keep them indefinitely.
 
+Rows in the `events` table are pruned too: `EVENTS_RETENTION_DAYS` (default 90) for
+detections, unlocks, faces and media rows, and the shorter `EVENTS_NOISE_RETENTION_DAYS`
+(default 14) for `health`, `sensor`, `ha_sensor` and `audio` rows. `0` keeps a class forever.
+The sweep runs in small batches in the background at most once an hour.
+
 ### Learning data retention
 
 An audit row is only checkable against ground truth if its image still exists, so

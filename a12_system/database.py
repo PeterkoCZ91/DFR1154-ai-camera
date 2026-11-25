@@ -8,14 +8,34 @@ import time
 from datetime import datetime
 
 
+# High-volume, low-value event types (hourly health JSON, every zigbee/HA
+# sensor message, loud-noise ticks). They get the shorter retention.
+NOISE_EVENT_TYPES = ("health", "sensor", "ha_sensor", "audio")
+
+
 class EventDB:
-    def __init__(self, db_path: str = "events.db"):
+    def __init__(
+        self,
+        db_path: str = "events.db",
+        events_retention_days: float = 90.0,
+        noise_retention_days: float = 14.0,
+        prune_interval_seconds: float = 3600.0,
+    ):
         self.db_path = db_path
+        # 0 = keep forever. The EventDB prunes itself opportunistically from
+        # log_event, so retention works even when nobody calls prune_events.
+        self.events_retention_days = events_retention_days
+        self.noise_retention_days = noise_retention_days
+        self.prune_interval_seconds = prune_interval_seconds
+        self._last_prune = time.time()  # first sweep one interval after start
+        self._prune_thread: threading.Thread | None = None
         self.lock = threading.Lock()
         self.conn = sqlite3.connect(db_path, timeout=10, check_same_thread=False)
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self._init_tables()
-        logging.info(f"Database initialized: {db_path} (WAL Mode, persistent connection)")
+        logging.info(
+            f"Database initialized: {db_path} (WAL Mode, persistent connection)"
+        )
 
     def _init_tables(self) -> None:
         """Create schema and indexes."""
@@ -82,16 +102,28 @@ class EventDB:
             logging.info("decision_audit: added inference_seconds column")
 
         # Indexes for common queries
-        c.execute("CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp)")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp)"
+        )
         c.execute("CREATE INDEX IF NOT EXISTS idx_events_type ON events(type)")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(type, timestamp)")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_decision_audit_timestamp ON decision_audit(timestamp)")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_decision_audit_outcome ON decision_audit(decision_outcome)")
-        c.execute("CREATE INDEX IF NOT EXISTS idx_decision_labels_truth ON decision_labels(truth)")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(type, timestamp)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_decision_audit_timestamp ON decision_audit(timestamp)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_decision_audit_outcome ON decision_audit(decision_outcome)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_decision_labels_truth ON decision_labels(truth)"
+        )
 
         self.conn.commit()
 
-    def log_event(self, event_type: str, label: str, value: float = 0.0, media_path: str = None) -> None:
+    def log_event(
+        self, event_type: str, label: str, value: float = 0.0, media_path: str = None
+    ) -> None:
         """Log an event (thread-safe)."""
         with self.lock:
             try:
@@ -105,6 +137,90 @@ class EventDB:
                 logging.debug(f"Event logged: {event_type} - {label}")
             except Exception as e:
                 logging.error(f"Failed to log event: {e}")
+        self._maybe_prune()
+
+    def _maybe_prune(self) -> None:
+        """Start a background prune at most once per prune_interval_seconds."""
+        now = time.time()
+        if now - self._last_prune < self.prune_interval_seconds:
+            return
+        if self.events_retention_days <= 0 and self.noise_retention_days <= 0:
+            return
+        thread = self._prune_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._last_prune = now
+        self._prune_thread = threading.Thread(
+            target=self.prune_events,
+            args=(self.events_retention_days, self.noise_retention_days),
+            name="events-prune",
+            daemon=True,
+        )
+        self._prune_thread.start()
+
+    def prune_events(
+        self,
+        max_age_days: float,
+        noise_max_age_days: float | None = None,
+        batch_size: int = 1000,
+    ) -> int:
+        """Delete expired rows from events; 0 for either limit means keep forever.
+
+        Noise types (NOISE_EVENT_TYPES) expire after noise_max_age_days, every
+        other type after max_age_days. Deletes in small batches, taking the lock
+        per batch so writers are never starved, then checkpoints the WAL.
+        """
+        if noise_max_age_days is None:
+            noise_max_age_days = max_age_days
+        now = time.time()
+        marks = ",".join("?" * len(NOISE_EVENT_TYPES))
+        clauses: list[tuple[str, tuple]] = []
+        if noise_max_age_days > 0:
+            clauses.append(
+                (
+                    f"type IN ({marks}) AND timestamp < ?",
+                    (*NOISE_EVENT_TYPES, now - noise_max_age_days * 86400),
+                )
+            )
+        if max_age_days > 0:
+            clauses.append(
+                (
+                    f"(type IS NULL OR type NOT IN ({marks})) AND timestamp < ?",
+                    (*NOISE_EVENT_TYPES, now - max_age_days * 86400),
+                )
+            )
+        total = 0
+        batch = max(1, batch_size)
+        for where, params in clauses:
+            while True:
+                with self.lock:
+                    try:
+                        cursor = self.conn.execute(
+                            f"DELETE FROM events WHERE id IN "
+                            f"(SELECT id FROM events WHERE {where} ORDER BY id LIMIT ?)",
+                            (*params, batch),
+                        )
+                        removed = cursor.rowcount
+                        self.conn.commit()
+                    except Exception as e:
+                        logging.error(f"Events cleanup failed: {e}")
+                        return total
+                total += removed
+                if removed < batch:
+                    break
+        if total:
+            with self.lock:
+                try:
+                    self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except Exception as e:
+                    logging.debug(f"Events WAL checkpoint skipped: {e}")
+            logging.info(
+                "Events cleanup: removed %d rows (events > %.0f d, noise > %.0f d)",
+                total,
+                max_age_days,
+                noise_max_age_days,
+            )
+        return total
 
     def log_decision_audit(self, **audit: object) -> int | None:
         """Persist one YOLO/policy decision without changing event logging.
@@ -128,13 +244,23 @@ class EventDB:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        timestamp, dt, audit["trigger_source"], audit["backend"],
-                        audit["candidate_label"], audit["candidate_confidence"],
-                        audit["yolo_confidence_threshold"], audit["notify_confidence_threshold"],
-                        audit["confirmations_required"], audit["confirmation_streak"],
-                        None if audit["sensor_confirmed"] is None else int(bool(audit["sensor_confirmed"])),
-                        json.dumps(audit["active_sensors"] or []), audit["event_score"],
-                        audit["notify_threshold"], audit["local_record_threshold"],
+                        timestamp,
+                        dt,
+                        audit["trigger_source"],
+                        audit["backend"],
+                        audit["candidate_label"],
+                        audit["candidate_confidence"],
+                        audit["yolo_confidence_threshold"],
+                        audit["notify_confidence_threshold"],
+                        audit["confirmations_required"],
+                        audit["confirmation_streak"],
+                        None
+                        if audit["sensor_confirmed"] is None
+                        else int(bool(audit["sensor_confirmed"])),
+                        json.dumps(audit["active_sensors"] or []),
+                        audit["event_score"],
+                        audit["notify_threshold"],
+                        audit["local_record_threshold"],
                         audit["decision_outcome"],
                         # Optional: several audit paths never run an inference.
                         audit.get("inference_seconds"),
@@ -190,10 +316,15 @@ class EventDB:
                         truth=excluded.truth, note=excluded.note
                     """,
                     (
-                        audit_id, now,
+                        audit_id,
+                        now,
                         datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
-                        truth, candidate_confidence, decision_outcome,
-                        trigger_source, image_path, note,
+                        truth,
+                        candidate_confidence,
+                        decision_outcome,
+                        trigger_source,
+                        image_path,
+                        note,
                     ),
                 )
                 self.conn.commit()
@@ -206,8 +337,10 @@ class EventDB:
         """Audit ids that already carry a verdict, so review can skip them."""
         with self.lock:
             try:
-                return {row[0] for row in self.conn.execute(
-                    "SELECT audit_id FROM decision_labels")}
+                return {
+                    row[0]
+                    for row in self.conn.execute("SELECT audit_id FROM decision_labels")
+                }
             except Exception as e:
                 logging.error(f"Failed to read decision labels: {e}")
                 return set()
@@ -221,12 +354,13 @@ class EventDB:
         with self.lock:
             try:
                 for start in range(0, len(ids), 500):
-                    chunk = ids[start:start + 500]
+                    chunk = ids[start : start + 500]
                     marks = ",".join("?" * len(chunk))
                     for row in self.conn.execute(
                         f"""SELECT id, candidate_confidence, decision_outcome,
                                    trigger_source, candidate_label
-                            FROM decision_audit WHERE id IN ({marks})""", chunk
+                            FROM decision_audit WHERE id IN ({marks})""",
+                        chunk,
                     ):
                         out[row[0]] = {
                             "candidate_confidence": row[1],
@@ -283,7 +417,9 @@ class EventDB:
                 logging.error(f"Failed to get events: {e}")
                 return []
 
-    def get_event_counts_since(self, since_timestamp: float) -> dict[tuple[str, str], int]:
+    def get_event_counts_since(
+        self, since_timestamp: float
+    ) -> dict[tuple[str, str], int]:
         """Return event counts grouped by type and label since a Unix timestamp."""
         with self.lock:
             try:
@@ -305,7 +441,9 @@ class EventDB:
                 logging.error(f"Failed to get event counts: {e}")
                 return {}
 
-    def get_event_values_since(self, event_type: str, since_timestamp: float) -> list[float]:
+    def get_event_values_since(
+        self, event_type: str, since_timestamp: float
+    ) -> list[float]:
         """Return the `value` of every event of one type since a Unix timestamp."""
         with self.lock:
             try:
