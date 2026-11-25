@@ -1,0 +1,7 @@
+[Unit]
+Description=A12 disk usage alert (Telegram)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/a12-disk-alert.sh
+Nice=10
