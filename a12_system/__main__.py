@@ -40,6 +40,23 @@ DATA_DIR = os.environ.get("A12_DATA_DIR", SCRIPT_DIR)
 CONFIG_DIR = os.environ.get("A12_CONFIG_DIR", SCRIPT_DIR)
 
 
+_yolo_window_lock = threading.Lock()
+
+
+def extend_external_yolo_window(shared_state: dict, until: float, source: str) -> bool:
+    """Extend the external YOLO window to `until`, never shortening it.
+
+    MQTT, HA and ESP32 callbacks run on different threads; the read-max-write
+    must not interleave or a shorter window can overwrite a longer one.
+    Returns whether a window was already active before this call.
+    """
+    with _yolo_window_lock:
+        current = float(shared_state.get("external_yolo_until", 0.0))
+        shared_state["external_yolo_until"] = max(current, until)
+        shared_state["external_yolo_source"] = source
+        return time.time() < current
+
+
 def _configure_compute_threads() -> int:
     """Keep native libraries from taking all CPU cores on the host."""
     requested = os.environ.get("A12_CV_THREADS", "1")
@@ -193,11 +210,9 @@ class Application:
                     # without YOLO confirmation. ESP32 motion gates YOLO only; physical
                     # PIR/HA sensors remain the sole source for unconditional clip saves.
                     window = float(self.runtime_config.get("external_trigger_yolo_window_seconds", 15.0))
-                    was_active = now < float(shared_state.get("external_yolo_until", 0.0))
-                    shared_state["external_yolo_until"] = max(
-                        float(shared_state.get("external_yolo_until", 0.0)), now + window
+                    was_active = extend_external_yolo_window(
+                        shared_state, now + window, "esp32_motion"
                     )
-                    shared_state["external_yolo_source"] = "esp32_motion"
                     if not was_active:
                         force_yolo_event.set()
                         logging.info("ESP32 motion: ON")
@@ -209,10 +224,7 @@ class Application:
                 now = time.time()
                 shared_state["last_esp32_motion"] = now
                 window = float(self.runtime_config.get("external_trigger_yolo_window_seconds", 15.0))
-                shared_state["external_yolo_until"] = max(
-                    float(shared_state.get("external_yolo_until", 0.0)), now + window
-                )
-                shared_state["external_yolo_source"] = "esp32_uncertain"
+                extend_external_yolo_window(shared_state, now + window, "esp32_uncertain")
                 force_yolo_event.set()
                 logging.info(f"ESP32 person_uncertain: conf={confidence:.2f} → forcing YOLO")
 
@@ -280,12 +292,7 @@ class Application:
         def ha_sensor_callback(entity_id, sensor_name, old_state, new_state, attributes):
             if new_state == "on":
                 window = float(self.runtime_config.get("external_trigger_yolo_window_seconds", 15.0))
-                until = time.time() + window
-                shared_state["external_yolo_until"] = max(
-                    float(shared_state.get("external_yolo_until", 0.0)),
-                    until,
-                )
-                shared_state["external_yolo_source"] = entity_id
+                extend_external_yolo_window(shared_state, time.time() + window, entity_id)
                 shared_state["last_sensor_activity"] = time.time()
                 shared_state["last_event_activity"] = time.time()
                 logging.info(
