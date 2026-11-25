@@ -1,6 +1,7 @@
 """Statistics tracking for face recognition and detection metrics."""
 
 import json
+import logging
 import os
 import threading
 import time
@@ -54,7 +55,7 @@ class Statistics:
                     self.face_no_face = cum.get("face_no_face", 0)
                     self.detections = defaultdict(int, cum.get("detections", {}))
         except Exception as e:
-            print(f"Failed to load stats: {e}")
+            logging.warning("Failed to load stats: %s", e)
 
     def record_face_attempt(self, result: FaceResult) -> None:
         """Count one check by what it established.
@@ -165,7 +166,7 @@ class Statistics:
                 os.replace(tmp_path, self.save_path)
                 return True
             except Exception as e:
-                print(f"Failed to save stats: {e}")
+                logging.warning("Failed to save stats: %s", e)
                 return False
 
     def _auto_save_loop(self) -> None:
@@ -175,7 +176,7 @@ class Statistics:
                 try:
                     self.save()
                 except Exception as e:
-                    print(f"Stats autosave failed: {e}")
+                    logging.warning("Stats autosave failed: %s", e)
 
     def stop(self) -> None:
         self.running = False

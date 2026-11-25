@@ -486,11 +486,14 @@ class DetectionPipeline:
 
         # Groq vision face recognition (optional, off without GROQ_API_KEY)
         self.groq_vision = None
+        self._groq_queue: queue.Queue = queue.Queue(maxsize=4)
+        self._groq_thread = threading.Thread(target=self._groq_worker, daemon=True)
         groq_api_key = runtime_config.get("groq_api_key", "")
         groq_faces_dir = os.path.join(script_dir, "known_faces")
         if groq_api_key:
             from .groq_vision import GroqVision
             self.groq_vision = GroqVision(groq_api_key, groq_faces_dir)
+            self._groq_thread.start()
             logging.info(f"{self.log_prefix} Groq vision face recognition enabled")
         else:
             logging.info(f"{self.log_prefix} Groq vision disabled (no GROQ_API_KEY)")
@@ -1548,6 +1551,8 @@ class DetectionPipeline:
                 counter_val = self.motion_frame_counter
         else:
             self.mqtt_client.publish("motion", "OFF")
+            # Motion ended: the next episode counts from 1 again.
+            self.motion_frame_counter = 0
             counter_val = 0
 
         # Decide whether to run YOLO
@@ -2500,29 +2505,9 @@ class DetectionPipeline:
             person_name = ""
             skip_telegram = False
 
-            if self.groq_vision is not None:
-                gname, gconf, gdecision = self.groq_vision.identify(frame)
-                if gdecision == "cooldown":
-                    pass  # rate limit — skip silently
-                else:
-                    self.db.log_event("face", gname or "unknown", gconf)
-                    self.mqtt_client.publish("face", gname or "unknown")
-                    logging.info(f"{self.log_prefix} Groq face: {gname} ({gconf:.2f}) → {gdecision}")
-
-                if gdecision == "auto":
-                    person_name = gname
-                    skip_telegram = True
-                    self._known_person_until = time.time() + 60.0
-                    allowed, why = self._groq_unlock_allowed(gname)
-                    if allowed:
-                        logging.info(f"{self.log_prefix} Known person '{gname}' — Telegram skipped, unlock queued")
-                        self._last_face_unlock_at = time.time()
-                        self._trigger_nuki_unlock(gname)
-                    else:
-                        logging.info(f"{self.log_prefix} Groq unlock for '{gname}' not allowed: {why}")
-                elif gdecision == "confirm":
-                    # A guess, not an identification: say so in the caption.
-                    person_name = f"{gname}?" if gname else ""
+            groq_deferred = self.groq_vision is not None
+            if groq_deferred:
+                pass  # identify() does HTTPS; runs on the groq worker below
 
             elif face is not None:
                 # Only a resident may put a name into the caption. Appending the
@@ -2549,12 +2534,18 @@ class DetectionPipeline:
             # Close the audit → media link while both are still in scope.
             self.db.set_decision_audit_media(audit_id, jpg_path)
 
-            if skip_telegram:
-                continue
-
             display_label = label
             if alarm_triggered:
                 display_label = "ALARM! " + label.upper()
+
+            if groq_deferred:
+                self._submit_groq_job(
+                    frame, display_label, timestamp, label_folder, should_notify, event_score
+                )
+                continue
+
+            if skip_telegram:
+                continue
 
             self._queue_notification(
                 display_label,
@@ -2564,6 +2555,72 @@ class DetectionPipeline:
                 send_telegram=should_notify,
                 event_score=event_score,
             )
+
+    def _submit_groq_job(self, frame, display_label, timestamp, label_folder,
+                         send_telegram, event_score) -> None:
+        """Hand the Groq lookup to its worker so the frame callback never waits on HTTPS.
+
+        One worker, FIFO, bounded queue: notifications keep their order. When
+        the queue is full the lookup is skipped and the alert goes out unnamed
+        rather than being lost.
+        """
+        job = (frame, display_label, timestamp, label_folder, send_telegram, event_score)
+        try:
+            self._groq_queue.put_nowait(job)
+        except queue.Full:
+            logging.warning(f"{self.log_prefix} Groq queue full - notifying without face lookup")
+            self._queue_notification(
+                display_label, timestamp, "", label_folder,
+                send_telegram=send_telegram, event_score=event_score,
+            )
+
+    def _groq_worker(self) -> None:
+        while self.running:
+            try:
+                job = self._groq_queue.get(timeout=1)
+            except queue.Empty:
+                continue
+            try:
+                self._run_groq_job(*job)
+            except Exception:
+                logging.exception(f"{self.log_prefix} Groq job failed")
+                try:
+                    _f, label, ts, folder, send, score = job
+                    self._queue_notification(label, ts, "", folder, send_telegram=send, event_score=score)
+                except Exception:
+                    logging.exception(f"{self.log_prefix} Groq fallback notification failed")
+
+    def _run_groq_job(self, frame, display_label, timestamp, label_folder,
+                      send_telegram, event_score) -> None:
+        person_name = ""
+        skip_telegram = False
+        gname, gconf, gdecision = self.groq_vision.identify(frame)
+        if gdecision != "cooldown":
+            self.db.log_event("face", gname or "unknown", gconf)
+            self.mqtt_client.publish("face", gname or "unknown")
+            logging.info(f"{self.log_prefix} Groq face: {gname} ({gconf:.2f}) → {gdecision}")
+
+        if gdecision == "auto":
+            person_name = gname
+            skip_telegram = True
+            self._known_person_until = time.time() + 60.0
+            allowed, why = self._groq_unlock_allowed(gname)
+            if allowed:
+                logging.info(f"{self.log_prefix} Known person '{gname}' — Telegram skipped, unlock queued")
+                self._last_face_unlock_at = time.time()
+                self._trigger_nuki_unlock(gname)
+            else:
+                logging.info(f"{self.log_prefix} Groq unlock for '{gname}' not allowed: {why}")
+        elif gdecision == "confirm":
+            # A guess, not an identification: say so in the caption.
+            person_name = f"{gname}?" if gname else ""
+
+        if skip_telegram:
+            return
+        self._queue_notification(
+            display_label, timestamp, person_name, label_folder,
+            send_telegram=send_telegram, event_score=event_score,
+        )
 
     def _handle_pir_recording(self, frame, current_time: float) -> None:
         """Create a clip for each new PIR/HA trigger even when YOLO finds no person."""
