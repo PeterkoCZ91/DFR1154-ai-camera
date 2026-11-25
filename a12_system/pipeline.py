@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Sequence
 from datetime import datetime
 
 import cv2
@@ -269,6 +270,24 @@ def _send_opening_notice_async(notifier, log_prefix, text, media_path):
                     pass
 
     threading.Thread(target=run, name="unlock-notice", daemon=True).start()
+
+
+CLIP_JPEG_QUALITY = 90
+
+
+class JpegFrames(Sequence):
+    """Read-only sequence of JPEG bytes that decodes to BGR arrays on access."""
+
+    def __init__(self, jpegs: list) -> None:
+        self._jpegs = list(jpegs)
+
+    def __len__(self) -> int:
+        return len(self._jpegs)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return JpegFrames(self._jpegs[index])
+        return cv2.imdecode(np.frombuffer(self._jpegs[index], np.uint8), cv2.IMREAD_COLOR)
 
 
 class DetectionPipeline:
@@ -2344,7 +2363,12 @@ class DetectionPipeline:
             return
 
         clip_frame = cv2.resize(frame, self.clip_frame_size)
-        self.frame_buffer.append((current_time, clip_frame))
+        # Keep JPEG bytes (~30-60 KB) instead of the raw array (~900 KB): the buffer
+        # and every queued notification's pre_frames would otherwise pin ~100 MB + 23 MB each.
+        ok, encoded = cv2.imencode(".jpg", clip_frame, [cv2.IMWRITE_JPEG_QUALITY, CLIP_JPEG_QUALITY])
+        if not ok:
+            return
+        self.frame_buffer.append((current_time, encoded.tobytes()))
         self.last_clip_buffer_sample = current_time
 
     def _handle_person_detections(
@@ -2860,7 +2884,8 @@ class DetectionPipeline:
                     for frame_ts, buffered_frame in buffered
                     if frame_ts > queued_at and frame_ts <= post_deadline
                 ]
-                frames = pre_frames + post_frames
+                # Decode lazily, one frame at a time, only while the clip is written.
+                frames = JpegFrames(pre_frames + post_frames)
 
                 # Try MP4 first. Audio is optional; if MP4 fails, keep GIF as
                 # the fallback so Telegram still gets a motion preview.
