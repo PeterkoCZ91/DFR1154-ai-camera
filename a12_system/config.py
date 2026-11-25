@@ -278,6 +278,10 @@ DEFAULT_CONFIG = {
     },
     "media_retention_days": 2,
     "decision_audit_retention_days": 30,
+    # events table (SQLite): 0 = keep forever. Noise = health / sensor /
+    # ha_sensor / audio rows, which are written constantly.
+    "events_retention_days": 90,
+    "events_noise_retention_days": 14,
     # Mute person alerts this long after a confirmed face opening for a
     # resident, unless a stranger verdict followed. 0 disables.
     "occupant_suppress_after_unlock_seconds": 120.0,
@@ -539,6 +543,8 @@ ENV_OVERRIDES = [
     ("EVENT_SCORE_LOCAL_RECORD_THRESHOLD", "event_scoring.local_record_threshold", _parse_int),
     ("MEDIA_RETENTION_DAYS", "media_retention_days", _parse_float),
     ("DECISION_AUDIT_RETENTION_DAYS", "decision_audit_retention_days", _parse_float),
+    ("EVENTS_RETENTION_DAYS", "events_retention_days", _parse_float),
+    ("EVENTS_NOISE_RETENTION_DAYS", "events_noise_retention_days", _parse_float),
     ("OCCUPANT_SUPPRESS_AFTER_UNLOCK_SECONDS", "occupant_suppress_after_unlock_seconds", _parse_float),
     ("PERSON_MEDIA_RETENTION_DAYS", "person_media_retention_days", _parse_float),
     ("CANDIDATE_SNAPSHOT_ENABLED", "candidate_snapshot_enabled", _parse_bool),
