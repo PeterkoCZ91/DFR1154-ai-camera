@@ -168,7 +168,11 @@ class Application:
         # UI reaches the next alert, without a restart.
         notifier.language_source = lambda: camera.ui_language
         self.stats = Statistics(save_path=os.path.join(DATA_DIR, "stats.json"))
-        self.db = EventDB(os.path.join(DATA_DIR, "events.db"))
+        self.db = EventDB(
+            os.path.join(DATA_DIR, "events.db"),
+            events_retention_days=config.get("events_retention_days", 90),
+            noise_retention_days=config.get("events_noise_retention_days", 14),
+        )
 
         # Shared state
         force_yolo_event = threading.Event()
