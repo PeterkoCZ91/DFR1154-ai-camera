@@ -216,4 +216,4 @@ class AudioMonitor:
             try:
                 self.callback(db, msg)
             except Exception:
-                pass
+                logging.exception("Audio callback failed")
