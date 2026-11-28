@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased] - 2026-10-28
 
+### Changed (A12 — camera health polling)
+- **The hourly `/health` check alerts once per degraded episode.** It used to send "ESP32 Health Warning" on every hourly poll for as long as the camera stayed `degraded`. Now Telegram gets one message on the way into `degraded`, another only when a new issue joins the set, and one "ESP32 health is back to ok" when it returns to `ok`. Every degraded poll is still logged. These messages skip the global Telegram cooldown, and a send that does not go out is retried on the next poll. The `power_health` warning is unchanged.
+- **The ~10 s light/uptime poll reads `/health` instead of `/status` when `/health` reports `ambient_light_lux`.** `/status` is about 190 keys and the poll needs two (`ambient_light_lux`, `uptime_seconds`). Firmware without the key in `/health` (older builds, the DFR1154 firmware) keeps using `/status`, as does a camera that drops the key after a downgrade. Camera reboot detection (uptime under 180 s) works from either endpoint. The fast poll never sends health alerts.
+
 ### Added (A12 — fewer redundant alerts and quieter logs)
 - **Person alerts are muted for a short window after a confirmed face opening (`OCCUPANT_SUPPRESS_AFTER_UNLOCK_SECONDS`, default 120, `0` disables).** Alert volume had grown from about 16 to about 146 a day, most of it residents coming through the door. The clip and snapshot are still saved and the decision is audited as `suppressed_after_unlock`. A stranger verdict inside the window still alerts, and a manual or Home Assistant opening does not start the mute. Trade-off: a second person without a visible face can go unreported for up to the window length.
 - **A daily process-memory sample** (cgroup `anon`, falling back to `VmRSS`) is stored as a `health`/`memory` event and shown in the 08:00 summary. One Telegram warning per day when it exceeds `MEMORY_WARN_MIB` (default 800, `0` disables the warning).

@@ -84,6 +84,17 @@ class StatusMonitor(threading.Thread):
         # so alert only when the counter increases or uptime is freshly short.
         self._last_total_restarts: int | None = None
 
+        # Health alert state. The camera reports the same degraded issues on every
+        # hourly poll for as long as they last, so alert only on the way into
+        # degraded (or when a new issue joins), and once more on the way out.
+        # None = no alert outstanding; otherwise the issues of the last degraded poll.
+        self._health_alert_issues: frozenset[str] | None = None
+
+        # Newer firmware puts ambient_light_lux and uptime_seconds in /health, so
+        # the fast poll can skip the much larger /status. Learned from the last
+        # /health reply; older firmware without the key keeps polling /status.
+        self._health_has_lux = False
+
     def _camera_url(self, *, force: bool = False) -> str:
         return resolve_camera_url(self.runtime_config.get("camera_url"), force=force)
 
@@ -298,23 +309,21 @@ class StatusMonitor(threading.Thread):
                 except Exception as e:
                     logging.debug(f"IR poll failed: {e}")
             else:
+                # Both values the fast poll needs are in /health on firmware that
+                # reports ambient_light_lux there; /status is ~190 keys for two.
+                endpoint = "health" if self._health_has_lux else "status"
                 try:
-                    resp = self.http_session.get(f"{camera_url}/status", timeout=5)
+                    resp = self.http_session.get(f"{camera_url}/{endpoint}", timeout=5)
                     if resp.status_code == 200:
                         data = resp.json()
-                        self.current_lux = data.get("ambient_light_lux", -1.0)
-                        # Detect camera reboot: uptime < 3 min means NVS values are stale.
-                        # Reset current_profile so _run_day_night_logic re-applies the profile.
-                        uptime = data.get("uptime_seconds", 9999)
-                        if uptime < 180 and self.current_profile != "UNKNOWN":
-                            logging.info(
-                                f"Camera reboot detected (uptime={uptime}s) — "
-                                "resetting profile for re-application"
-                            )
-                            self.current_profile = "UNKNOWN"
-                            self._pending_profile = None
+                        if endpoint == "health":
+                            # Firmware rolled back to one without the key: fall
+                            # back to /status from the next poll on. No alerting
+                            # here — that stays on the hourly _check_health.
+                            self._health_has_lux = "ambient_light_lux" in data
+                        self._apply_light_and_uptime(data)
                 except Exception as e:
-                    logging.debug(f"Status poll failed: {e}")
+                    logging.debug(f"Status poll ({endpoint}) failed: {e}")
 
             if self.runtime_config.get("audio_enabled", False):
                 try:
@@ -328,6 +337,58 @@ class StatusMonitor(threading.Thread):
             logging.error(f"Status polling error: {e}")
             time.sleep(5)
 
+    def _apply_light_and_uptime(self, data: dict) -> None:
+        """Take ambient light and detect a camera reboot from /status or /health."""
+        self.current_lux = data.get("ambient_light_lux", -1.0)
+        # Detect camera reboot: uptime < 3 min means NVS values are stale.
+        # Reset current_profile so _run_day_night_logic re-applies the profile.
+        uptime = data.get("uptime_seconds", 9999)
+        if uptime < 180 and self.current_profile != "UNKNOWN":
+            logging.info(
+                f"Camera reboot detected (uptime={uptime}s) — "
+                "resetting profile for re-application"
+            )
+            self.current_profile = "UNKNOWN"
+            self._pending_profile = None
+
+    @staticmethod
+    def _parse_issues(raw) -> frozenset[str]:
+        """The firmware sends issues as one comma-separated string."""
+        if isinstance(raw, (list, tuple)):
+            items = [str(item) for item in raw]
+        else:
+            items = str(raw or "").split(",")
+        issues = frozenset(item.strip() for item in items if item.strip())
+        return issues or frozenset({"unknown"})
+
+    def _alert_health(self, health: dict) -> None:
+        """Telegram on the transition into degraded, on a new issue, and on recovery.
+
+        Every degraded poll is still logged; only the operator message is
+        de-duplicated. A send that did not leave (rate limit, Telegram down)
+        does not update the state, so the next hourly poll tries again.
+        """
+        status = health.get("overall_health")
+        if status == "degraded":
+            issues = self._parse_issues(health.get("issues"))
+            issues_text = ", ".join(sorted(issues))
+            msg = f"ESP32 Health Warning: {issues_text}"
+            logging.warning(msg)
+            previous = self._health_alert_issues
+            if previous is None or not issues <= previous:
+                sent = self.notifier.send_telegram(msg, bypass_cooldown=True)
+                if sent is False:
+                    return
+            # Track the current set (not a union): an issue that clears and
+            # later returns is news again.
+            self._health_alert_issues = issues
+        elif status == "ok" and self._health_alert_issues is not None:
+            msg = f"ESP32 health is back to ok (was: {', '.join(sorted(self._health_alert_issues))})."
+            logging.info(msg)
+            sent = self.notifier.send_telegram(msg, bypass_cooldown=True)
+            if sent is not False:
+                self._health_alert_issues = None
+
     def _check_health(self) -> None:
         try:
             camera_url = self._camera_url()
@@ -339,10 +400,8 @@ class StatusMonitor(threading.Thread):
                 self.current_rssi = health.get("wifi_rssi", 0)
                 self.mqtt_client.publish("rssi", str(self.current_rssi))
 
-                if health.get("overall_health") == "degraded":
-                    msg = f"ESP32 Health Warning: {health.get('issues', 'unknown')}"
-                    self.notifier.send_telegram(msg)
-                    logging.warning(msg)
+                self._health_has_lux = "ambient_light_lux" in health
+                self._alert_health(health)
 
                 total_restarts = int(health.get("total_restarts", 0) or 0)
                 uptime_seconds = int(health.get("uptime_seconds", 0) or 0)

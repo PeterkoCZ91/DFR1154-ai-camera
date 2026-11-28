@@ -48,6 +48,7 @@ CZECH: dict[str, str] = {
     'Camera stream lost ({}s) — reconnecting...': 'Ztracen stream z kamery ({} s) — připojuji znovu...',
     'Camera signal recovered.': 'Signál z kamery je zpět.',
     'ESP32 Health Warning: {}': 'Varování o stavu ESP32: {}',
+    'ESP32 health is back to ok (was: {}).': 'Stav ESP32 je zase v pořádku (předtím: {}).',
     'ESP32 Power Warning: reason={} total_restarts={} poweron={} brownout={} uptime={}s': 'Varování o napájení ESP32: příčina={} restartů celkem={} zapnutí={} podpětí={} běží={}s',
     'A12 resource warning\nRAM: {}/{} MB ({}%)\nConsider reducing clip buffer or raising mem_limit in compose.': 'A12 varování o zdrojích\nRAM: {}/{} MB ({} %)\nZvaž zmenšení bufferu klipů nebo zvýšení mem_limit v compose.',
 
