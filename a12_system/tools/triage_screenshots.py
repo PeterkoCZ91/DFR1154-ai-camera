@@ -11,7 +11,15 @@ the a12 container (single thread, under `nice`):
 a mid-range resident score, copies them aside and builds a contact sheet.
 Nothing is ever deleted or moved.
 """
-import argparse, glob, json, os, pickle, re, shutil, sys, time
+import argparse
+import glob
+import json
+import os
+import pickle
+import re
+import shutil
+import sys
+import time
 import numpy as np
 import cv2
 
@@ -85,10 +93,9 @@ def scan(args):
 
 
 def select(args):
-    rows = [json.loads(l) for l in open(OUT)]
+    rows = [json.loads(line) for line in open(OUT)]
     cands = {n: [] for n in NAMES}
     hist = {n: np.zeros(12, int) for n in NAMES}
-    bins = np.arange(0.0, 0.61, 0.05)
     for r in rows:
         for fc in r["faces"]:
             sc = dict(zip(NAMES, fc["sc"])) if "sc" in fc else {n: fc[n] for n in NAMES}  # old rows: per-name keys
