@@ -47,6 +47,29 @@ def _part_content_length(buffer: bytes, soi: int) -> int | None:
     return declared
 
 
+def _part_timestamp_ms(buffer: bytes, soi: int) -> int | None:
+    """The part's X-Timestamp (camera capture time, ms since its boot), or None.
+
+    Only looked for between the part's Content-Type/Content-Length and the
+    JPEG itself, so a header of the previous part is never picked up.
+    """
+    start = max(0, soi - _PART_HEADER_LOOKBEHIND)
+    headers = buffer[start:soi]
+    lowered = headers.lower()
+    part_start = max(lowered.rfind(b"content-type:"), lowered.rfind(b"content-length:"))
+    key = lowered.rfind(b"x-timestamp:")
+    if key == -1 or key < part_start:
+        return None
+    line_end = headers.find(b"\r\n", key)
+    if line_end == -1:
+        return None
+    try:
+        value = int(headers[key + len(b"x-timestamp:") : line_end].strip())
+    except ValueError:
+        return None
+    return value if 0 <= value < (1 << 32) else None
+
+
 def stall_event_detail(freeze_summary: str | None, health: dict | None) -> str:
     """Compact one-line stall diagnosis for the events DB.
 
@@ -72,6 +95,8 @@ class Camera:
     # episodes (a second stream client starves, so this is the only way to see
     # the actual bytes A12 received).
     last_raw_jpg: bytes | None = None
+    # X-Timestamp of the frame being processed (camera ms since boot), if sent.
+    last_frame_capture_ms: int | None = None
     # Freeze-window telemetry of the most recent "Stream frozen" break, for the
     # caller to persist alongside the camera health snapshot.
     last_freeze_summary: str | None = None
@@ -348,7 +373,7 @@ class Camera:
         """
         if freeze_timeout is None:
             freeze_timeout = self.freeze_timeout
-        raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=3)
+        raw_queue: queue.Queue[tuple[bytes, int | None]] = queue.Queue(maxsize=3)
         frame_queue: queue.Queue = queue.Queue(maxsize=1)
         stop_event = threading.Event()
 
@@ -435,6 +460,7 @@ class Camera:
                                 # Do not discard the headers while waiting: doing
                                 # so loses Content-Length on the next iteration.
                                 break
+                            capture_ms = _part_timestamp_ms(buffer, a)
                             jpg = buffer[a : a + declared]
                             buffer = buffer[a + declared :]
                             if not (jpg.startswith(b"\xff\xd8") and jpg.endswith(b"\xff\xd9")):
@@ -444,7 +470,7 @@ class Camera:
                             frame_count += 1
                             telemetry["raw_total"] = frame_count
                             telemetry["last_raw_at"] = time.time()
-                            put_drop_oldest(raw_queue, jpg)
+                            put_drop_oldest(raw_queue, (jpg, capture_ms))
                             continue
 
                         # No usable Content-Length: fall back to marker scanning.
@@ -459,12 +485,13 @@ class Camera:
                             if a > 0:
                                 buffer = buffer[a:]
                             break
+                        capture_ms = _part_timestamp_ms(buffer, a)
                         jpg = buffer[a : b + 2]
                         buffer = buffer[b + 2 :]
                         frame_count += 1
                         telemetry["raw_total"] = frame_count
                         telemetry["last_raw_at"] = time.time()
-                        put_drop_oldest(raw_queue, jpg)
+                        put_drop_oldest(raw_queue, (jpg, capture_ms))
             except Exception as e:
                 # Closing the response from the main loop makes iter_content()
                 # raise (urllib3's "'NoneType' object has no attribute 'read'").
@@ -503,7 +530,7 @@ class Camera:
             logging.info(f"{self.log_prefix} Decode thread started")
             while not stop_event.is_set():
                 try:
-                    jpg = raw_queue.get(timeout=1.0)
+                    jpg, capture_ms = raw_queue.get(timeout=1.0)
                 except queue.Empty:
                     continue
 
@@ -525,7 +552,7 @@ class Camera:
                     else:
                         decoded_frames += 1
                         self.last_raw_jpg = jpg
-                        put_drop_oldest(frame_queue, frame)
+                        put_drop_oldest(frame_queue, (frame, capture_ms))
                 except Exception as e:
                     note_decode_error(str(e))
             logging.info(
@@ -588,7 +615,7 @@ class Camera:
                     # Processing can take longer than the stream timeout while
                     # the drain and decoder continue receiving healthy frames.
                     remaining = freeze_timeout - (time.monotonic() - last_frame_time)
-                    frame = frame_queue.get(timeout=max(0.001, min(1.0, remaining)))
+                    frame, capture_ms = frame_queue.get(timeout=max(0.001, min(1.0, remaining)))
                 except queue.Empty:
                     if not drain.is_alive() or not decoder.is_alive():
                         break
@@ -597,6 +624,8 @@ class Camera:
                         reason = "frozen"
                         break
                     continue
+                # Read by the pipeline in this same thread, during the callback.
+                self.last_frame_capture_ms = capture_ms
                 callback(frame)
                 # The watchdog measures waiting for a frame, excluding work
                 # performed by our own callback (inference, disk, notifications).

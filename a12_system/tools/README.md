@@ -1,5 +1,16 @@
 # A12 Tools
 
+## face_shadow_report.py — Sharpest-Frame Shadow Summary
+
+Reads `Face shadow:` lines (written with `FACE_UNLOCK_SHARPEST_FRAME_MODE=shadow`)
+and prints how often the sharpest frame since the last check scored better
+than the newest one, the score delta, and how often it would have crossed
+`face_unlock.min_score` when the newest did not (and the reverse).
+
+```bash
+python3 a12_system/tools/face_shadow_report.py a12.log a12.log.1 [--min-score 0.60]
+```
+
 ## evaluate_face_unlock.py — Offline Quality and Confirmation Replay
 
 Runs on a **copy** of saved `face_debug/*.jpg`, the two ONNX face models,

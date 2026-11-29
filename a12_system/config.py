@@ -114,6 +114,12 @@ DEFAULT_CONFIG = {
         # so this sits well above it.
         "min_score": 0.60,
         "cooldown_seconds": 60.0,
+        # "off" | "shadow" | "on". Shadow scores every frame in the PIR window,
+        # re-checks the sharpest one since the last face check in a background
+        # thread and only logs the comparison ("Face shadow:" lines, read with
+        # tools/face_shadow_report.py). "on" is not implemented yet and runs as
+        # shadow. See sharp_frame.py.
+        "sharpest_frame_mode": "off",
         # Fresh per-frame checks that must agree, on one person track, within
         # window_seconds — not the episode verdict, which repeats every frame.
         "confirmations": 2,
@@ -487,6 +493,7 @@ ENV_OVERRIDES = [
     ("FACE_UNLOCK_MIN_SCORE", "face_unlock.min_score", _parse_float),
     ("FACE_UNLOCK_COOLDOWN_SECONDS", "face_unlock.cooldown_seconds", _parse_float),
     ("FACE_UNLOCK_SHADOW_MIN_SCORE", "face_unlock.shadow_min_score", _parse_float),
+    ("FACE_UNLOCK_SHARPEST_FRAME_MODE", "face_unlock.sharpest_frame_mode", str),
     ("FACE_UNLOCK_TRACK_MIN_CONFIDENCE", "face_unlock.track_min_confidence", _parse_float),
     ("FACE_UNLOCK_TRACK_GAP_SECONDS", "face_unlock.track_gap_seconds", _parse_float),
     ("FACE_BUDGET_REFILL_SECONDS", "face_recognition.budget_refill_seconds", _parse_float),

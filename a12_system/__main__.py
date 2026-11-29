@@ -330,6 +330,8 @@ class Application:
             status_monitor=self.status_monitor,
             script_dir=DATA_DIR,
         )
+        # The camera's capture clock (X-Timestamp) of the frame being processed.
+        self.pipeline.frame_capture_ms = lambda: camera.last_frame_capture_ms
 
         # Telegram Bot Service
         if config.get("telegram", {}).get("enabled", False) and self.pipeline:

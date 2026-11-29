@@ -26,6 +26,18 @@ from .detection import crop_person_box_with_origin, face_row_in_frame
 from .door_unlock import ha_lock, ha_unlock, mqtt_unlatch
 from .face_liveness import LivenessPolicy
 from .face_shadow import ArcFaceShadow
+from .sharp_frame import (
+    Candidate,
+    SharpestFrameTracker,
+    ShadowJob,
+    ShadowWorker,
+    age_ms,
+    choose_region,
+    parse_mode,
+    shadow_line,
+    sharpness_score,
+    summarise_check,
+)
 from .face_quality import QualityPolicy, quality_reasons
 from .face_window import FaceUnlockWindow
 from .nuki_log import NukiActivity
@@ -1609,6 +1621,7 @@ class DetectionPipeline:
             trigger_source = yolo_reason
             self.last_periodic_yolo = current_time
 
+        self._note_sharp_frame(frame, current_time)
         self._buffer_clip_frame_if_needed(frame, current_time)
         self._handle_pir_recording(frame, current_time)
 
@@ -2176,6 +2189,12 @@ class DetectionPipeline:
         self._face_debug_written = self._count_face_debug_crops()
         self.face_shadow = self._load_face_shadow(face_cfg)
         self._last_arc = None
+        # Sharpest frame between checks (face_unlock.sharpest_frame_mode). The
+        # worker and its own face models are only built on the first job.
+        self._sharp_tracker = SharpestFrameTracker()
+        self._sharp_worker = None
+        self._sharp_face_row = (None, 0.0)
+        self._sharp_on_warned = False
 
     def _load_face_shadow(self, face_cfg: dict):
         """The ArcFace second opinion, or None when it is not configured or
@@ -2348,9 +2367,114 @@ class DetectionPipeline:
             episode.record(check)
             self._last_face_check_at = now
             self.stats.record_face_attempt(check)
+            self._sharp_after_check(frame, check, now)
         verdict = episode.verdict()
         self._note_stranger_verdicts(verdict, check)
         return verdict, check
+
+    # --- sharpest frame between face checks (shadow) ----------------------
+    #
+    # Read-only towards every decision: nothing here touches the episode, the
+    # unlock window, the budget, notifications or the lock. See sharp_frame.py.
+
+    def _sharp_mode(self) -> str:
+        cfg = getattr(self, "runtime_config", None) or {}
+        mode = parse_mode(cfg.get("face_unlock.sharpest_frame_mode", "off"))
+        if mode == "on":
+            if not getattr(self, "_sharp_on_warned", False):
+                self._sharp_on_warned = True
+                logging.warning(
+                    f"{self.log_prefix} face_unlock.sharpest_frame_mode=on is not "
+                    "implemented yet; running as shadow (log only)"
+                )
+            # TODO(sharpest-frame step 2): check the best candidate instead of
+            # the newest frame once the shadow data says it helps.
+            mode = "shadow"
+        return mode
+
+    def _note_sharp_frame(self, frame, now: float) -> None:
+        """Score this frame and keep it if it is the sharpest since the last check."""
+        tracker = getattr(self, "_sharp_tracker", None)
+        if tracker is None or self._sharp_mode() == "off":
+            if tracker is not None and tracker.best is not None:
+                tracker.reset()
+            return
+        try:
+            box = getattr(self.detector, "last_person_box", None)
+            # The same conditions that let a face check run at all.
+            if (
+                box is None
+                or getattr(self, "groq_vision", None) is not None
+                or not (getattr(self, "runtime_config", None) or {}).get(
+                    "face_recognition", {}
+                ).get("enabled", False)
+                or not self._pir_window_active(now)
+            ):
+                tracker.reset()
+                return
+            row, row_at = getattr(self, "_sharp_face_row", (None, 0.0))
+            region, source = choose_region(
+                row, now - row_at if row is not None else None, box
+            )
+            score = sharpness_score(frame, region)
+            if score is None:
+                return
+            clock = getattr(self, "frame_capture_ms", None)
+            capture_ms = clock() if callable(clock) else None
+            tracker.offer(Candidate(frame, score, region, source, box, now, capture_ms))
+        except Exception as e:
+            tracker.reset()
+            logging.debug(f"Sharp frame scoring failed: {e}")
+
+    def _sharp_worker_get(self) -> ShadowWorker:
+        worker = getattr(self, "_sharp_worker", None)
+        if worker is None:
+            detector = self.detector
+
+            def factory():
+                make = getattr(detector, "shadow_copy", None)
+                return make() if make is not None else None
+
+            worker = ShadowWorker(
+                factory, lambda frame, box, margin: crop_person_box_with_origin(frame, box, margin)[0]
+            )
+            self._sharp_worker = worker
+        return worker
+
+    def _sharp_after_check(self, frame, check, now: float) -> None:
+        """After a real check: hand the sharpest earlier frame to the shadow.
+
+        Never blocks: a busy worker drops the job. The check itself, and what
+        the caller does with it, are not affected in any way.
+        """
+        tracker = getattr(self, "_sharp_tracker", None)
+        if tracker is None:
+            return
+        try:
+            if self._sharp_mode() == "off":
+                tracker.reset()
+                return
+            row = getattr(check, "face_row", None)
+            if row is not None:
+                self._sharp_face_row = (row, now)
+            best, newest, count = tracker.take()
+            if best is None:
+                return
+            info = summarise_check(check)
+            checked = newest if newest is not None and newest.frame is frame else None
+            info["sharp"] = checked.score if checked is not None else None
+            if best.frame is frame:
+                logging.info(f"{self.log_prefix} " + shadow_line(info, None, n_candidates=count))
+                return
+            if checked is not None:
+                age = age_ms(checked, best)
+            else:
+                age = int(round((now - best.at) * 1000))
+            job = ShadowJob(best, info, count, age, self._face_box_margin, self.log_prefix)
+            self._sharp_worker_get().submit(job)
+        except Exception as e:
+            tracker.reset()
+            logging.debug(f"Sharp frame shadow skipped: {e}")
 
     def _buffer_clip_frame_if_needed(self, frame, current_time: float) -> None:
         """Keep a rolling pre-event buffer at idle FPS; ramp to clip_fps during active windows.

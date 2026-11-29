@@ -1,5 +1,6 @@
 """YOLO object detection, motion detection, and face recognition."""
 
+import copy
 import logging
 import math
 import os
@@ -141,12 +142,7 @@ class Detector:
         models_dir = cfg.get(
             "known_faces_dir", os.environ.get("A12_DATA_DIR", self.script_dir)
         )
-        detector_path = os.path.join(
-            models_dir, cfg.get("yunet_model", "face_detection_yunet_2023mar.onnx")
-        )
-        recognizer_path = os.path.join(
-            models_dir, cfg.get("sface_model", "face_recognition_sface_2021dec.onnx")
-        )
+        detector_path, recognizer_path = self._face_model_paths(cfg)
         missing = [p for p in (detector_path, recognizer_path) if not os.path.exists(p)]
         if missing:
             logging.warning(f"SFace backend unavailable, missing: {', '.join(missing)}")
@@ -155,16 +151,8 @@ class Detector:
         self.face_cosine_threshold = float(
             cfg.get("cosine_threshold", DEFAULT_COSINE_THRESHOLD)
         )
-        min_face_size = int(cfg.get("min_face_size", DEFAULT_MIN_FACE_SIZE))
         try:
-            self.face_backend = SFaceBackend.from_paths(
-                detector_path,
-                recognizer_path,
-                self.face_cosine_threshold,
-                float(cfg.get("detector_score_threshold", 0.6)),
-                min_face_size=min_face_size,
-                detect_max_side=int(cfg.get("detect_max_side", DEFAULT_DETECT_MAX_SIDE)),
-            )
+            self.face_backend = self._new_sface_backend(cfg, detector_path, recognizer_path)
         except Exception as e:
             logging.error(f"SFace backend init failed: {e}")
             self.face_backend = None
@@ -184,6 +172,48 @@ class Detector:
             f"SFace backend ready, {len(self.known_face_names)} enrolled encodings"
         )
         return True
+
+    def _face_model_paths(self, cfg: dict) -> tuple:
+        models_dir = cfg.get(
+            "known_faces_dir", os.environ.get("A12_DATA_DIR", self.script_dir)
+        )
+        return (
+            os.path.join(models_dir, cfg.get("yunet_model", "face_detection_yunet_2023mar.onnx")),
+            os.path.join(models_dir, cfg.get("sface_model", "face_recognition_sface_2021dec.onnx")),
+        )
+
+    def _new_sface_backend(self, cfg: dict, detector_path: str, recognizer_path: str):
+        return SFaceBackend.from_paths(
+            detector_path,
+            recognizer_path,
+            self.face_cosine_threshold,
+            float(cfg.get("detector_score_threshold", 0.6)),
+            min_face_size=int(cfg.get("min_face_size", DEFAULT_MIN_FACE_SIZE)),
+            detect_max_side=int(cfg.get("detect_max_side", DEFAULT_DETECT_MAX_SIDE)),
+        )
+
+    def shadow_copy(self) -> "Optional[Detector]":
+        """A Detector for a second thread: same gallery, its own face models.
+
+        OpenCV's FaceDetectorYN and FaceRecognizerSF each wrap one dnn::Net
+        whose input size and blobs change on every call, so one instance must
+        not run in two threads at once. `identify_person` also writes
+        `last_lead_face_row` and reads it back. The copy shares the gallery
+        lists (never changed after start-up) and gets fresh model objects, so
+        neither thread ever waits for, or corrupts, the other. None when the
+        main detector has no face backend.
+        """
+        if getattr(self, "face_backend", None) is None:
+            return None
+        cfg = self.config.get("face_recognition", {}) or {}
+        detector_path, recognizer_path = self._face_model_paths(cfg)
+        twin = copy.copy(self)
+        twin.face_backend = self._new_sface_backend(cfg, detector_path, recognizer_path)
+        twin.last_lead_face_row = None
+        twin.last_person_box = None
+        twin.previous_frame_gray = None
+        twin.net = None  # never runs YOLO
+        return twin
 
     def _gallery_paths(self, cfg: dict, default_dir: str) -> list:
         """Galleries for THIS backend only.

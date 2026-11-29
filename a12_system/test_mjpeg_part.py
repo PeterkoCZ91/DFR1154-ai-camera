@@ -12,7 +12,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from a12_system.camera import _part_content_length
+from a12_system.camera import _part_content_length, _part_timestamp_ms
 
 
 def _part(payload_len: int, extra_headers: bytes = b"") -> bytes:
@@ -85,3 +85,53 @@ def test_header_beyond_lookbehind_is_not_used():
 def test_soi_at_buffer_start_does_not_underflow():
     buf = b"\xff\xd8payload"
     assert _part_content_length(buf, 0) is None
+
+
+def test_reads_the_capture_timestamp():
+    buf = _part(4096, b"X-Timestamp: 123456\r\nX-Frame-Age: 12\r\n") + b"\xff\xd8payload"
+    assert _part_timestamp_ms(buf, buf.find(b"\xff\xd8")) == 123456
+
+
+def test_timestamp_of_the_previous_part_is_not_borrowed():
+    first = _part(11, b"X-Timestamp: 111\r\n") + b"\xff\xd8" + b"a" * 9
+    second = _part(22) + b"\xff\xd8" + b"b" * 20
+    buf = first + second
+    assert _part_timestamp_ms(buf, buf.find(b"\xff\xd8", len(first))) is None
+
+
+def test_missing_or_garbled_timestamp_is_none():
+    plain = _part(10) + b"\xff\xd8x"
+    assert _part_timestamp_ms(plain, plain.find(b"\xff\xd8")) is None
+    bad = _part(10, b"X-Timestamp: soon\r\n") + b"\xff\xd8x"
+    assert _part_timestamp_ms(bad, bad.find(b"\xff\xd8")) is None
+
+
+def test_stream_exposes_the_capture_timestamp_during_the_callback():
+    import cv2
+    import numpy as np
+
+    from a12_system.camera import Camera
+
+    ok, enc = cv2.imencode(".jpg", np.zeros((48, 64, 3), np.uint8))
+    jpeg = enc.tobytes()
+    payload = _part(len(jpeg), b"X-Timestamp: 4242\r\n") + jpeg + b"\r\n"
+
+    class _Response:
+        closed = False
+
+        def iter_content(self, chunk_size=8192):
+            while not self.closed:
+                yield payload
+
+        def close(self):
+            self.closed = True
+
+    cam = object.__new__(Camera)
+    cam.log_prefix = "[test:cam]"
+    cam.configure_stall_detection({})
+    seen = []
+    cam.process_stream(
+        _Response(), lambda frame: seen.append(cam.last_frame_capture_ms),
+        reconnect_requested=lambda: len(seen) >= 1,
+    )
+    assert seen and seen[0] == 4242
