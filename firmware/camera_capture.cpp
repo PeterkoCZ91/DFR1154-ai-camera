@@ -54,6 +54,9 @@ static bool isInActiveHours() {
 volatile unsigned long g_lastPersonPhotoTime = 0;
 
 // PERF counters — reset at startup, readable via getPerfXxx() for 30s log in main loop
+#ifndef PERSON_FORCE_ENABLED
+#define PERSON_FORCE_ENABLED 0
+#endif
 static volatile uint32_t motion_trigger_count = 0;   // times motion woke personDetectionTask
 static volatile uint32_t ai_fallback_count    = 0;   // times AI didn't confirm → fallback photo sent
 static volatile uint32_t pd_positive_count    = 0;   // inference runs with person detected
@@ -323,7 +326,13 @@ void motionTask(void* p) {
         // MQTT reconnect + keepalive (moved here from loop() which is starved by captureTask on Core 1)
         mqttLoop();
 
-        if (!config.motion_detection_enabled) {
+        // PERSON_FORCE_ENABLED=1 does the same for person detection (bench builds only).
+        // MOTION_FORCE_ENABLED=1 (bench builds only) runs the motion decode even when the
+        // setting is off, so decode timings can be measured on a unit that has it disabled.
+#ifndef MOTION_FORCE_ENABLED
+#define MOTION_FORCE_ENABLED 0
+#endif
+        if (!MOTION_FORCE_ENABLED && !config.motion_detection_enabled) {
             if (frameCopy) {
                 free(frameCopy);
                 frameCopy = nullptr;
@@ -437,7 +446,7 @@ void motionTask(void* p) {
         if (motionDetector.isMotionDetected() && isInActiveHours()) {
             unsigned long now = millis();
 
-            bool personGateReady = config.person_detection_enabled &&
+            bool personGateReady = (PERSON_FORCE_ENABLED || config.person_detection_enabled) &&
                                    personDetectionTaskHandle &&
                                    personDetector.isReady();
 
@@ -524,7 +533,7 @@ void personDetectionTask(void* p) {
 
     while (true) {
         // Guard: if person detection disabled at runtime, park the task
-        if (!config.person_detection_enabled) {
+        if (!PERSON_FORCE_ENABLED && !config.person_detection_enabled) {
             if (presenceActive) {
                 Serial.println("PD: disabled at runtime, clearing presence");
                 mqttPublishPerson(false, 0);

@@ -2,6 +2,19 @@
 #include "config.h"
 #include "img_converters.h"
 #include "tracker.h"
+#include "jpeg_dc_luma.h"
+#include <esp_heap_caps.h>
+
+// 1 = decode with the DC-only luma decoder (jpeg_dc_luma.cpp), tjpgd only as fallback.
+#ifndef PERSON_DC_TIMING_SAMPLE
+#define PERSON_DC_TIMING_SAMPLE 0
+#endif
+#ifndef PERSON_DC_DECODE
+#define PERSON_DC_DECODE 1
+#endif
+// Own workspace: the decoder keeps no globals, so it needs no lock and cannot collide
+// with tjpgd running in the motion task. Owned by the person-detection task alone.
+static JpegDcWork* s_dcWork = nullptr;
 
 extern Config config;
 
@@ -104,24 +117,64 @@ bool PersonDetector::prepareInput(const uint8_t* jpeg_data, size_t jpeg_len,
         return false;
     }
 
-    bool converted = jpg2rgb565(jpeg_data, jpeg_len, grayscale_buffer, JPG_SCALE_8X);
-    if (!converted) {
-        Serial.println("PersonDetector: JPEG decode failed");
-        return false;
+    bool haveGray = false;
+#if PERSON_DC_DECODE
+    if (!s_dcWork && psramFound())
+        s_dcWork = (JpegDcWork*)heap_caps_malloc(sizeof(JpegDcWork), MALLOC_CAP_SPIRAM);
+    if (s_dcWork) {
+        int dw = 0, dh = 0;
+        uint32_t t0 = millis();
+        JpegDcResult r = jpegDcLumaDecode(jpeg_data, jpeg_len, grayscale_buffer,
+                                          PD_DECODE_BUF_SIZE, &dw, &dh, s_dcWork);
+        uint32_t dcMs = millis() - t0;
+        if (r == JDC_OK && dw > 1 && dh > 1) {
+            scaled_w = dw;   // ceil(width / 8), may be 1 larger than frame_w / 8
+            scaled_h = dh;
+            haveGray = true;
+#if PERSON_DC_TIMING_SAMPLE
+            // Bench only: every 8th call also time tjpgd on the same frame (into the
+            // luma buffer's tail is not possible, so decode to a scratch copy first).
+            static uint32_t n = 0;
+            if ((++n % 8) == 0) {
+                uint8_t* keep = (uint8_t*)ps_malloc((size_t)dw * dh);
+                if (keep) {
+                    memcpy(keep, grayscale_buffer, (size_t)dw * dh);
+                    uint32_t t1 = millis();
+                    bool ok = jpg2rgb565(jpeg_data, jpeg_len, grayscale_buffer, JPG_SCALE_8X);
+                    uint32_t tjMs = millis() - t1;
+                    memcpy(grayscale_buffer, keep, (size_t)dw * dh);
+                    free(keep);
+                    Serial.printf("PersonDetector: decode DC %u ms, tjpgd %u ms%s\n",
+                                  (unsigned)dcMs, (unsigned)tjMs, ok ? "" : " (tjpgd failed)");
+                }
+            }
+#else
+            (void)dcMs;
+#endif
+        }
     }
+#endif
+    if (!haveGray) {
+        bool converted = jpg2rgb565(jpeg_data, jpeg_len, grayscale_buffer, JPG_SCALE_8X);
+        if (!converted) {
+            Serial.println("PersonDetector: JPEG decode failed");
+            return false;
+        }
 
-    // Step 2: RGB565 → grayscale in-place (overwrite grayscale_buffer)
-    // RGB565: RRRRRGGGGGGBBBBB (16 bit)
-    uint16_t* rgb565 = (uint16_t*)grayscale_buffer;
-    uint8_t* gray = grayscale_buffer;  // Write grayscale from start (smaller, safe in-place)
-    for (int i = 0; i < scaled_w * scaled_h; i++) {
-        uint16_t pixel = rgb565[i];
-        uint8_t r = (pixel >> 11) & 0x1F;
-        uint8_t g = (pixel >> 5) & 0x3F;
-        uint8_t b = pixel & 0x1F;
-        // Weighted average with 5/6/5 bit expansion
-        gray[i] = (uint8_t)((r * 8 * 77 + g * 4 * 150 + b * 8 * 29) >> 8);
+        // Step 2: RGB565 → grayscale in-place (overwrite grayscale_buffer)
+        // RGB565: RRRRRGGGGGGBBBBB (16 bit)
+        uint16_t* rgb565 = (uint16_t*)grayscale_buffer;
+        uint8_t* gray = grayscale_buffer;  // Write grayscale from start (smaller, safe in-place)
+        for (int i = 0; i < scaled_w * scaled_h; i++) {
+            uint16_t pixel = rgb565[i];
+            uint8_t r = (pixel >> 11) & 0x1F;
+            uint8_t g = (pixel >> 5) & 0x3F;
+            uint8_t b = pixel & 0x1F;
+            // Weighted average with 5/6/5 bit expansion
+            gray[i] = (uint8_t)((r * 8 * 77 + g * 4 * 150 + b * 8 * 29) >> 8);
+        }
     }
+    uint8_t* gray = grayscale_buffer;
 
     // Step 3: Bilinear resize grayscale (scaled_w × scaled_h) → input_buffer (64×64)
     int dst_w = PD_INPUT_WIDTH;

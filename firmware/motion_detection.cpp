@@ -2,8 +2,32 @@
 #include "img_converters.h"
 #include <esp_heap_caps.h>
 #include "esp_camera.h"
+#include "jpeg_dc_luma.h"
+
+// 1 = decode with the DC-only luma decoder and use tjpgd only for frames it cannot
+// handle; 0 = always tjpgd (3.12.54 behaviour). Build with -DMOTION_DC_DECODE=0 to
+// rule the new decoder out.
+#ifndef MOTION_DC_DECODE
+#define MOTION_DC_DECODE 1
+#endif
+// Every Nth frame is decoded a second time with tjpgd, only to log both timings and
+// the brightness difference. 0 (default) disables the sample: tjpgd keeps global state
+// and the person-detection task can use it at the same time, so this is for bench
+// measurements only.
+#ifndef MOTION_DC_SHADOW_EVERY
+#define MOTION_DC_SHADOW_EVERY 0
+#endif
 
 MotionDetector motionDetector;
+
+static volatile MotionDecodeStats g_decStats = {false, 0, 0, 0, 0, 0};
+MotionDecodeStats getMotionDecodeStats() {
+    MotionDecodeStats s;
+    s.dc_active = g_decStats.dc_active; s.dc_ms = g_decStats.dc_ms;
+    s.tjpgd_ms = g_decStats.tjpgd_ms; s.fallbacks = g_decStats.fallbacks;
+    s.dc_frames = g_decStats.dc_frames; s.shadow_luma_diff = g_decStats.shadow_luma_diff;
+    return s;
+}
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -42,6 +66,34 @@ static void rgb565BoxFilterToGray(const uint8_t* rgb565, int srcW, int srcH,
             gray[y * dstW + x] = (uint8_t)(sum / cnt);
         }
     }
+}
+
+// Same box filter for the DC decoder's 8-bit luma output.
+static void lumaBoxFilterToGray(const uint8_t* luma, int srcW, int srcH,
+                                uint8_t* gray, int dstW, int dstH) {
+    for (int y = 0; y < dstH; y++) {
+        int sy0 = (y * srcH) / dstH;
+        int sy1 = ((y + 1) * srcH) / dstH;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        for (int x = 0; x < dstW; x++) {
+            int sx0 = (x * srcW) / dstW;
+            int sx1 = ((x + 1) * srcW) / dstW;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            uint32_t sum = 0;
+            int cnt = 0;
+            for (int iy = sy0; iy < sy1; iy++) {
+                const uint8_t* row = luma + iy * srcW;
+                for (int ix = sx0; ix < sx1; ix++) { sum += row[ix]; cnt++; }
+            }
+            gray[y * dstW + x] = (uint8_t)(sum / cnt);
+        }
+    }
+}
+
+static int meanGray(const uint8_t* g, int n) {
+    uint32_t s = 0;
+    for (int i = 0; i < n; i++) s += g[i];
+    return (int)(s / n);
 }
 
 // 4×4 block averaging: MOTION_DECODE_W×MOTION_DECODE_H → MOTION_GRID_W×MOTION_GRID_H
@@ -84,7 +136,7 @@ static int spatialFilter8(const uint8_t* mask, uint8_t* filtered) {
 // ── Class ─────────────────────────────────────────────────────────────────────
 
 MotionDetector::MotionDetector()
-    : rgb565_buf(nullptr), gray_buf(nullptr),
+    : rgb565_buf(nullptr), gray_buf(nullptr), shadow_gray(nullptr), dc_work(nullptr), decode_count(0),
       motion_detected(false), motion_score(0), motion_pct(0.0f),
       confirm_counter(0), frame_counter(0),
       avg_brightness(128), prev_brightness(128),
@@ -100,6 +152,8 @@ MotionDetector::MotionDetector()
 MotionDetector::~MotionDetector() {
     if (rgb565_buf) { free(rgb565_buf); rgb565_buf = nullptr; }
     if (gray_buf)   { free(gray_buf);   gray_buf   = nullptr; }
+    if (shadow_gray){ free(shadow_gray);shadow_gray= nullptr; }
+    if (dc_work)    { free(dc_work);    dc_work    = nullptr; }
 }
 
 bool MotionDetector::init() {
@@ -123,6 +177,19 @@ bool MotionDetector::init() {
         if (gray_buf)   { free(gray_buf);   gray_buf   = nullptr; }
         return false;
     }
+
+#if MOTION_DC_DECODE
+    // Workspace is owned by the motion task alone (the decoder keeps no globals), so
+    // it does not collide with tjpgd running in the person-detection task.
+    if (psramFound()) {
+        dc_work = (JpegDcWork*)heap_caps_malloc(sizeof(JpegDcWork), MALLOC_CAP_SPIRAM);
+        shadow_gray = (uint8_t*)heap_caps_malloc(gray_bytes, MALLOC_CAP_SPIRAM);
+    }
+    g_decStats.dc_active = (dc_work != nullptr);
+    Serial.printf("[Motion] Frame decoder: %s\n", dc_work ? "DC-only luma (tjpgd fallback)" : "tjpgd (no PSRAM for DC workspace)");
+#else
+    Serial.println("[Motion] Frame decoder: tjpgd (DC decoder disabled at build time)");
+#endif
 
     for (int i = 0; i < MOTION_GRID_W * MOTION_GRID_H; i++) bgModel[i] = 128.0f;
     frame_counter = 0;
@@ -150,11 +217,55 @@ bool MotionDetector::decodeAndSubsample(const uint8_t* jpeg, size_t jpeg_len,
                                          int frame_w, int frame_h) {
     if (!rgb565_buf || !gray_buf || !jpeg || jpeg_len == 0) return false;
 
-    // Decode JPEG at 1/8 scale via tjpgd
-    if (!jpg2rgb565(jpeg, jpeg_len, rgb565_buf, JPG_SCALE_8X)) return false;
-
     int decW, decH;
     decodedDims(frame_w, frame_h, decW, decH);
+    decode_count++;
+
+#if MOTION_DC_DECODE
+    if (dc_work) {
+        int dw = 0, dh = 0;
+        uint32_t t0 = millis();
+        JpegDcResult r = jpegDcLumaDecode(jpeg, jpeg_len, rgb565_buf,
+                                          MOTION_DECODE_MAX_W * MOTION_DECODE_MAX_H,
+                                          &dw, &dh, dc_work);
+        uint32_t dcMs = millis() - t0;
+        if (r == JDC_OK && dw > 0 && dh > 0) {
+            lumaBoxFilterToGray(rgb565_buf, dw, dh, gray_buf, MOTION_DECODE_W, MOTION_DECODE_H);
+            g_decStats.dc_ms = dcMs;
+            g_decStats.dc_frames = g_decStats.dc_frames + 1;
+#if MOTION_DC_SHADOW_EVERY > 0
+            if (shadow_gray && (decode_count % MOTION_DC_SHADOW_EVERY) == 0) {
+                uint32_t t1 = millis();
+                if (jpg2rgb565(jpeg, jpeg_len, rgb565_buf, JPG_SCALE_8X)) {
+                    uint32_t tjMs = millis() - t1;
+                    rgb565BoxFilterToGray(rgb565_buf, decW, decH, shadow_gray,
+                                          MOTION_DECODE_W, MOTION_DECODE_H);
+                    int diff = meanGray(gray_buf, MOTION_DECODE_W * MOTION_DECODE_H) -
+                               meanGray(shadow_gray, MOTION_DECODE_W * MOTION_DECODE_H);
+                    g_decStats.tjpgd_ms = tjMs;
+                    g_decStats.shadow_luma_diff = diff;
+                    Serial.printf("[Motion] decode sample %dx%d: DC %u ms, tjpgd %u ms, mean luma diff %+d\n",
+                                  frame_w, frame_h, (unsigned)dcMs, (unsigned)tjMs, diff);
+                }
+            }
+#endif
+            computeBlockGrid(gray_buf, blockGrid);
+            return true;
+        }
+        g_decStats.fallbacks = g_decStats.fallbacks + 1;
+        static uint32_t lastLog = 0;
+        if (lastLog == 0 || millis() - lastLog > 60000) {
+            lastLog = millis();
+            Serial.printf("[Motion] DC decoder: %s (%dx%d), using tjpgd; %u fallbacks so far\n",
+                          jpegDcResultName(r), dw, dh, (unsigned)g_decStats.fallbacks);
+        }
+    }
+#endif
+
+    // Decode JPEG at 1/8 scale via tjpgd
+    uint32_t tt = millis();
+    if (!jpg2rgb565(jpeg, jpeg_len, rgb565_buf, JPG_SCALE_8X)) return false;
+    g_decStats.tjpgd_ms = millis() - tt;
 
     // Box-filter subsample decoded RGB565 → 80×60 grayscale
     rgb565BoxFilterToGray(rgb565_buf, decW, decH,

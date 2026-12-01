@@ -160,6 +160,7 @@ extern uint32_t getPerfAiFallbacks();
 extern uint32_t getPerfPdPositives();
 extern uint32_t getPerfPdNegatives();
 extern uint32_t getPerfLastInferenceMs();
+#include "motion_detection.h"
 
 static void freeTelegramMessagePayload(TelegramMessage& msg) {
   if (msg.has_photo && msg.photo_data != NULL) {
@@ -2554,6 +2555,9 @@ void loop() {
                   getPerfLastInferenceMs(), getPerfMotionTriggers(),
                   getPerfPdPositives(), getPerfPdNegatives(),
                   getTelegramSentCount(), getPerfAiFallbacks());
+    MotionDecodeStats ds = getMotionDecodeStats();
+    Serial.printf("MOTION-DECODE: dc=%d dc_ms=%u tjpgd_ms=%u dc_frames=%u fallbacks=%u luma_diff=%+d\n",
+                  (int)ds.dc_active, ds.dc_ms, ds.tjpgd_ms, ds.dc_frames, ds.fallbacks, (int)ds.shadow_luma_diff);
     lastHeapCheck = millis();
   }
 

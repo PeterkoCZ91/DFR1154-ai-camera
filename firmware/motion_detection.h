@@ -29,6 +29,20 @@
 #define MOTION_GRID_W             20     // MOTION_DECODE_W / MOTION_BLOCK_SIZE
 #define MOTION_GRID_H             15     // MOTION_DECODE_H / MOTION_BLOCK_SIZE
 
+struct JpegDcWork;
+
+// Decode timing, readable from any task (values are written by the motion task only).
+struct MotionDecodeStats {
+    bool     dc_active;        // DC-only luma decoder in use (else tjpgd only)
+    uint32_t dc_ms;            // last DC decode time
+    uint32_t tjpgd_ms;         // last tjpgd (jpg2rgb565 1/8) decode time, shadow-sampled
+    uint32_t fallbacks;        // frames the DC decoder handed to tjpgd since boot
+    uint32_t dc_frames;        // frames decoded by the DC decoder since boot
+    int32_t  shadow_luma_diff; // mean grey, DC minus tjpgd, on the last shadow sample
+};
+
+MotionDecodeStats getMotionDecodeStats();
+
 class MotionDetector {
 public:
     MotionDetector();
@@ -57,6 +71,9 @@ private:
     // PSRAM buffers (allocated in init)
     uint8_t* rgb565_buf;  // MOTION_DECODE_MAX_W * MOTION_DECODE_MAX_H * 2 bytes
     uint8_t* gray_buf;    // MOTION_DECODE_W * MOTION_DECODE_H bytes
+    uint8_t* shadow_gray; // same size; only used by the periodic tjpgd timing sample
+    JpegDcWork* dc_work;  // ~26 kB Huffman tables (PSRAM), NULL -> tjpgd only
+    uint32_t decode_count;
 
     // Block-level model — small enough to live in regular heap
     float   bgModel[MOTION_GRID_W * MOTION_GRID_H];
