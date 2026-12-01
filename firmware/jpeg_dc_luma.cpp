@@ -28,6 +28,10 @@
 // * Output value = block mean = DC * Q0 / 8 + 128, rounded like libjpeg's 1x1
 //   reduced IDCT (DESCALE by 3) and clamped to 0..255.
 
+// Records the source line of a rejection in the workspace (diagnostics only, see
+// JpegDcWork::failLine) and returns. Not a behaviour change: same return values.
+#define JDC_FAIL(res) do { w->failLine = (uint16_t)__LINE__; return (res); } while (0)
+
 namespace {
 
 struct BitReader {
@@ -196,7 +200,9 @@ JpegDcResult jpegDcLumaDecode(const uint8_t* data, size_t len,
     if (outW) *outW = 0;
     if (outH) *outH = 0;
     if (!data || !out || !w || len < 4) return JDC_CORRUPT;
-    if (data[0] != 0xFF || data[1] != 0xD8) return JDC_CORRUPT;
+    w->failLine = 0; w->failMarker = 0; w->failNcomp = 0; w->failDri = 0;
+    w->failSampling[0] = w->failSampling[1] = w->failSampling[2] = 0;
+    if (data[0] != 0xFF || data[1] != 0xD8) JDC_FAIL(JDC_CORRUPT);
 
     for (int i = 0; i < 4; i++) {
         w->dc[i].defined = false;
@@ -213,60 +219,63 @@ JpegDcResult jpegDcLumaDecode(const uint8_t* data, size_t len,
     size_t pos = 2;
     for (;;) {
         // Find the next marker; 0xFF fill bytes before it are legal.
-        if (pos >= len) return JDC_CORRUPT;
-        if (data[pos] != 0xFF) return JDC_CORRUPT;
+        if (pos >= len) JDC_FAIL(JDC_CORRUPT);
+        if (data[pos] != 0xFF) JDC_FAIL(JDC_CORRUPT);
         while (pos < len && data[pos] == 0xFF) pos++;
-        if (pos >= len) return JDC_CORRUPT;
+        if (pos >= len) JDC_FAIL(JDC_CORRUPT);
         uint8_t m = data[pos++];
+        w->failMarker = m;
 
-        if (m == 0xD9) return JDC_CORRUPT;                  // EOI before any scan
+        if (m == 0xD9) JDC_FAIL(JDC_CORRUPT);                  // EOI before any scan
         if (m == 0x01 || (m >= 0xD0 && m <= 0xD8)) continue;  // standalone markers
-        if (pos + 2 > len) return JDC_CORRUPT;
+        if (pos + 2 > len) JDC_FAIL(JDC_CORRUPT);
         size_t segLen = rd16(data + pos);
-        if (segLen < 2 || pos + segLen > len) return JDC_CORRUPT;
+        if (segLen < 2 || pos + segLen > len) JDC_FAIL(JDC_CORRUPT);
         const uint8_t* s = data + pos + 2;
         size_t n = segLen - 2;
         pos += segLen;
 
         if (m == 0xC0 || m == 0xC1) {   // baseline / extended sequential, Huffman
-            if (haveSof || n < 6) return JDC_CORRUPT;
-            if (s[0] != 8) return JDC_UNSUPPORTED;          // 12-bit samples
+            if (haveSof || n < 6) JDC_FAIL(JDC_CORRUPT);
+            if (s[0] != 8) JDC_FAIL(JDC_UNSUPPORTED);          // 12-bit samples
             height = rd16(s + 1);
             width = rd16(s + 3);
             ncomp = s[5];
-            if (width == 0 || height == 0) return JDC_UNSUPPORTED;  // DNL not supported
-            if (ncomp != 1 && ncomp != 3) return JDC_UNSUPPORTED;
-            if (n < 6 + 3 * (size_t)ncomp) return JDC_CORRUPT;
+            if (width == 0 || height == 0) JDC_FAIL(JDC_UNSUPPORTED);  // DNL not supported
+            if (ncomp != 1 && ncomp != 3) JDC_FAIL(JDC_UNSUPPORTED);
+            if (n < 6 + 3 * (size_t)ncomp) JDC_FAIL(JDC_CORRUPT);
             for (int c = 0; c < ncomp; c++) {
                 comps[c].id = s[6 + 3 * c];
                 comps[c].h  = s[7 + 3 * c] >> 4;
                 comps[c].v  = s[7 + 3 * c] & 15;
                 comps[c].tq = s[8 + 3 * c];
                 if (comps[c].h < 1 || comps[c].h > 4 || comps[c].v < 1 || comps[c].v > 4 ||
-                    comps[c].tq > 3) return JDC_CORRUPT;
+                    comps[c].tq > 3) JDC_FAIL(JDC_CORRUPT);
             }
             haveSof = true;
+            w->failNcomp = (uint8_t)ncomp;
+            for (int c = 0; c < ncomp; c++) w->failSampling[c] = (uint16_t)((comps[c].h << 4) | comps[c].v);
             int ow = (width + 7) / 8, oh = (height + 7) / 8;
             if (outW) *outW = ow;
             if (outH) *outH = oh;
-            if ((size_t)ow * (size_t)oh > outCap) return JDC_TOO_BIG;
+            if ((size_t)ow * (size_t)oh > outCap) JDC_FAIL(JDC_TOO_BIG);
         } else if ((m >= 0xC2 && m <= 0xC3) || (m >= 0xC5 && m <= 0xC7) ||
                    (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF)) {
-            return JDC_UNSUPPORTED;   // progressive, lossless, hierarchical, arithmetic
+            JDC_FAIL(JDC_UNSUPPORTED);   // progressive, lossless, hierarchical, arithmetic
         } else if (m == 0xCC) {
-            return JDC_UNSUPPORTED;   // arithmetic conditioning
+            JDC_FAIL(JDC_UNSUPPORTED);   // arithmetic conditioning
         } else if (m == 0xC4) {       // DHT, possibly several tables
             size_t i = 0;
             while (i < n) {
-                if (i + 17 > n) return JDC_CORRUPT;
+                if (i + 17 > n) JDC_FAIL(JDC_CORRUPT);
                 int tc = s[i] >> 4, th = s[i] & 15;
-                if (tc > 1 || th > 3) return JDC_CORRUPT;
+                if (tc > 1 || th > 3) JDC_FAIL(JDC_CORRUPT);
                 const uint8_t* counts = s + i + 1;
                 int total = 0;
                 for (int k = 0; k < 16; k++) total += counts[k];
-                if (total > 256 || i + 17 + (size_t)total > n) return JDC_CORRUPT;
+                if (total > 256 || i + 17 + (size_t)total > n) JDC_FAIL(JDC_CORRUPT);
                 JpegDcHuff* h = tc ? &w->ac[th] : &w->dc[th];
-                if (!buildHuff(h, counts, s + i + 17, total)) return JDC_CORRUPT;
+                if (!buildHuff(h, counts, s + i + 17, total)) JDC_FAIL(JDC_CORRUPT);
                 if (tc) buildAcFast(h, counts);
                 i += 17 + (size_t)total;
             }
@@ -274,38 +283,39 @@ JpegDcResult jpegDcLumaDecode(const uint8_t* data, size_t len,
             size_t i = 0;
             while (i < n) {
                 int pq = s[i] >> 4, tq = s[i] & 15;
-                if (pq > 1 || tq > 3) return JDC_CORRUPT;
+                if (pq > 1 || tq > 3) JDC_FAIL(JDC_CORRUPT);
                 size_t sz = pq ? 128 : 64;
-                if (i + 1 + sz > n) return JDC_CORRUPT;
+                if (i + 1 + sz > n) JDC_FAIL(JDC_CORRUPT);
                 // Zig-zag index 0 is the DC quantiser in either precision.
                 w->qdc[tq] = pq ? rd16(s + i + 1) : s[i + 1];
                 w->qdefined[tq] = true;
                 i += 1 + sz;
             }
         } else if (m == 0xDD) {       // DRI
-            if (n < 2) return JDC_CORRUPT;
+            if (n < 2) JDC_FAIL(JDC_CORRUPT);
             restartInterval = rd16(s);
+            w->failDri = (uint16_t)restartInterval;
         } else if (m == 0xDA) {       // SOS: the entropy-coded data follows
-            if (!haveSof) return JDC_CORRUPT;
-            if (n < 1) return JDC_CORRUPT;
+            if (!haveSof) JDC_FAIL(JDC_CORRUPT);
+            if (n < 1) JDC_FAIL(JDC_CORRUPT);
             int ns = s[0];
-            if (n < 1 + 2 * (size_t)ns + 3) return JDC_CORRUPT;
+            if (n < 1 + 2 * (size_t)ns + 3) JDC_FAIL(JDC_CORRUPT);
             // A single scan carrying every component is all this decoder handles:
             // multi-scan baseline files (one component per scan) are legal but no
             // camera produces them.
-            if (ns != ncomp) return JDC_UNSUPPORTED;
+            if (ns != ncomp) JDC_FAIL(JDC_UNSUPPORTED);
             for (int k = 0; k < ns; k++) {
                 int cid = s[1 + 2 * k];
-                if (comps[k].id != cid) return JDC_UNSUPPORTED;   // scan order != frame order
+                if (comps[k].id != cid) JDC_FAIL(JDC_UNSUPPORTED);   // scan order != frame order
                 comps[k].td = s[2 + 2 * k] >> 4;
                 comps[k].ta = s[2 + 2 * k] & 15;
-                if (comps[k].td > 3 || comps[k].ta > 3) return JDC_CORRUPT;
+                if (comps[k].td > 3 || comps[k].ta > 3) JDC_FAIL(JDC_CORRUPT);
                 if (!w->dc[comps[k].td].defined || !w->ac[comps[k].ta].defined)
-                    return JDC_UNSUPPORTED;   // e.g. MJPEG without DHT (implied tables)
-                if (!w->qdefined[comps[k].tq]) return JDC_CORRUPT;
+                    JDC_FAIL(JDC_UNSUPPORTED);   // e.g. MJPEG without DHT (implied tables)
+                if (!w->qdefined[comps[k].tq]) JDC_FAIL(JDC_CORRUPT);
             }
             const uint8_t* sp = s + 1 + 2 * ns;
-            if (sp[0] != 0 || sp[1] != 63 || sp[2] != 0) return JDC_UNSUPPORTED;  // not sequential
+            if (sp[0] != 0 || sp[1] != 63 || sp[2] != 0) JDC_FAIL(JDC_UNSUPPORTED);  // not sequential
             break;
         }
         // APPn, COM, DNL, anything else: skipped by length.
@@ -329,11 +339,11 @@ JpegDcResult jpegDcLumaDecode(const uint8_t* data, size_t len,
     } else {
         // Luma must carry the maximum sampling factors, otherwise its blocks do
         // not map 1:1 onto the 1/8 output grid.
-        if (comps[0].h != hmax || comps[0].v != vmax) return JDC_UNSUPPORTED;
+        if (comps[0].h != hmax || comps[0].v != vmax) JDC_FAIL(JDC_UNSUPPORTED);
         mcusX = (width + 8 * hmax - 1) / (8 * hmax);
         mcusY = (height + 8 * vmax - 1) / (8 * vmax);
         for (int c = 0; c < ncomp; c++) blocksPerMcu += comps[c].h * comps[c].v;
-        if (blocksPerMcu > 10) return JDC_CORRUPT;   // T.81 limit
+        if (blocksPerMcu > 10) JDC_FAIL(JDC_CORRUPT);   // T.81 limit
     }
 
     const int32_t q0 = w->qdc[comps[0].tq];
@@ -350,12 +360,12 @@ JpegDcResult jpegDcLumaDecode(const uint8_t* data, size_t len,
                     // End of interval: the next bytes must be RSTn. Anything else
                     // means lost sync; resynchronising is not worth it for a motion
                     // frame (the caller falls back or skips the frame).
-                    if (br.paddingConsumed()) return JDC_CORRUPT;
+                    if (br.paddingConsumed()) JDC_FAIL(JDC_CORRUPT);
                     br.resetForRestart();
                     const uint8_t* q = br.p;
-                    if (q >= br.end || *q != 0xFF) return JDC_CORRUPT;
+                    if (q >= br.end || *q != 0xFF) JDC_FAIL(JDC_CORRUPT);
                     while (q < br.end && *q == 0xFF) q++;
-                    if (q >= br.end || *q != 0xD0 + expectRst) return JDC_CORRUPT;
+                    if (q >= br.end || *q != 0xD0 + expectRst) JDC_FAIL(JDC_CORRUPT);
                     br.p = q + 1;
                     expectRst = (expectRst + 1) & 7;
                     dcPred[0] = dcPred[1] = dcPred[2] = 0;
@@ -373,7 +383,7 @@ JpegDcResult jpegDcLumaDecode(const uint8_t* data, size_t len,
                         // DC difference.
                         br.refill();
                         int t = decodeSym(br, dct);
-                        if (t < 0 || t > 11) return JDC_CORRUPT;
+                        if (t < 0 || t > 11) JDC_FAIL(JDC_CORRUPT);
                         if (br.nbits < t) br.refill();
                         int diff = extendSign(br.take(t), t);
                         dcPred[c] += diff;
@@ -388,14 +398,14 @@ JpegDcResult jpegDcLumaDecode(const uint8_t* data, size_t len,
                                 continue;
                             }
                             int rs = decodeSym(br, act);
-                            if (rs < 0) return JDC_CORRUPT;
+                            if (rs < 0) JDC_FAIL(JDC_CORRUPT);
                             int r = rs >> 4, sz = rs & 15;
                             if (sz == 0) {
                                 if (r != 15) break;   // EOB
                                 k += 16;              // ZRL
                                 continue;
                             }
-                            if (sz > 10) return JDC_CORRUPT;
+                            if (sz > 10) JDC_FAIL(JDC_CORRUPT);
                             if (br.nbits < sz) br.refill();
                             br.skip(sz);
                             k += r + 1;
@@ -418,7 +428,7 @@ JpegDcResult jpegDcLumaDecode(const uint8_t* data, size_t len,
                     }
                 }
             }
-            if (br.paddingConsumed()) return JDC_CORRUPT;   // ran into a marker or the end
+            if (br.paddingConsumed()) JDC_FAIL(JDC_CORRUPT);   // ran into a marker or the end
         }
     }
     return JDC_OK;

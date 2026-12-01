@@ -60,6 +60,13 @@ struct JpegDcWork {
     JpegDcHuff ac[4];
     uint16_t   qdc[4];      // DC quantiser of each table (the only one we need)
     bool       qdefined[4];
+    // Diagnostics of the LAST failed call (reset at the start of every call, so
+    // meaningful only when it did not return JDC_OK). Not used for decoding.
+    uint16_t   failLine;    // line in jpeg_dc_luma.cpp of the return that rejected the frame
+    uint8_t    failMarker;  // last JPEG marker byte parsed before the failure (0 = none)
+    uint8_t    failNcomp;   // SOF component count (0 = SOF not parsed)
+    uint16_t   failSampling[3];  // SOF (h << 4 | v) of components 0..2
+    uint16_t   failDri;     // restart interval seen before the failure
 };
 
 // Decodes `data` (len bytes) into `out` as an outW x outH luma image, row-major,
@@ -73,5 +80,42 @@ JpegDcResult jpegDcLumaDecode(const uint8_t* data, size_t len,
                               int* outW, int* outH, JpegDcWork* work);
 
 const char* jpegDcResultName(JpegDcResult r);
+
+// Why the DC decoder could not serve frames, kept by each calling task (one writer
+// per instance, 32-bit fields, read without a lock by the HTTP handlers: a torn
+// read across fields is possible and acceptable for a diagnostic). Counter slots:
+// 0 = decoded fine but the header size disagreed with the ring's, then the
+// JpegDcResult values (1 unsupported, 2 corrupt, 3 too big).
+#define JDC_STAT_SLOTS 4
+struct JpegDcFallbackStats {
+    uint32_t counts[JDC_STAT_SLOTS];
+    uint32_t lastMs;        // millis() of the last fallback, 0 = none yet
+    uint32_t lastLen;       // JPEG size in bytes
+    uint16_t lastSlot;      // counter slot of the last fallback
+    uint16_t lastLine;      // JpegDcWork::failLine
+    uint16_t lastDw, lastDh;        // 1/8-scale size from the JPEG header (0 = SOF not parsed)
+    uint16_t lastExpW, lastExpH;    // 1/8-scale size the ring reported for the frame
+    uint8_t  lastMarker;
+    uint8_t  lastNcomp;
+    uint16_t lastSampling[3];
+    uint16_t lastDri;
+};
+
+// Records one fallback. Call from the owning task only.
+inline void jpegDcStatsRecord(JpegDcFallbackStats* st, JpegDcResult r, const JpegDcWork* w,
+                              int dw, int dh, int expW, int expH, size_t len, uint32_t nowMs) {
+    unsigned slot = (r >= 1 && r < JDC_STAT_SLOTS) ? (unsigned)r : 0u;
+    st->counts[slot]++;
+    st->lastMs = nowMs ? nowMs : 1;
+    st->lastLen = (uint32_t)len;
+    st->lastSlot = (uint16_t)slot;
+    st->lastLine = (r == JDC_OK) ? 0 : w->failLine;
+    st->lastDw = (uint16_t)dw; st->lastDh = (uint16_t)dh;
+    st->lastExpW = (uint16_t)expW; st->lastExpH = (uint16_t)expH;
+    st->lastMarker = w->failMarker;
+    st->lastNcomp = w->failNcomp;
+    for (int i = 0; i < 3; i++) st->lastSampling[i] = w->failSampling[i];
+    st->lastDri = w->failDri;
+}
 
 #endif // JPEG_DC_LUMA_H

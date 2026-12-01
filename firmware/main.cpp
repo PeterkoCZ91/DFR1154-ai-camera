@@ -2558,6 +2558,11 @@ void loop() {
     MotionDecodeStats ds = getMotionDecodeStats();
     Serial.printf("MOTION-DECODE: dc=%d dc_ms=%u tjpgd_ms=%u dc_frames=%u fallbacks=%u luma_diff=%+d\n",
                   (int)ds.dc_active, ds.dc_ms, ds.tjpgd_ms, ds.dc_frames, ds.fallbacks, (int)ds.shadow_luma_diff);
+    if (ds.fallbacks) {
+      Serial.printf("MOTION-DECODE-FALLBACK: size=%u unsupported=%u corrupt=%u too_big=%u | last: len=%u line=%u marker=0x%02X ncomp=%u sampling0=0x%02X\n",
+                    ds.reason_counts[0], ds.reason_counts[1], ds.reason_counts[2], ds.reason_counts[3],
+                    ds.last_len, ds.last_line, ds.last_marker, ds.last_ncomp, ds.last_sampling0);
+    }
     lastHeapCheck = millis();
   }
 

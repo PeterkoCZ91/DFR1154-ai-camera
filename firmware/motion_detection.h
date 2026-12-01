@@ -39,6 +39,14 @@ struct MotionDecodeStats {
     uint32_t fallbacks;        // frames the DC decoder handed to tjpgd since boot
     uint32_t dc_frames;        // frames decoded by the DC decoder since boot
     int32_t  shadow_luma_diff; // mean grey, DC minus tjpgd, on the last shadow sample
+    // Why frames fell back (last failed frame); counts: [0] size mismatch, [1] unsupported,
+    // [2] corrupt, [3] too big.
+    uint32_t reason_counts[4];
+    uint32_t last_len;         // JPEG size of the last fallback frame
+    uint16_t last_line;        // jpeg_dc_luma.cpp line that rejected it
+    uint8_t  last_marker;      // last JPEG marker parsed before the failure
+    uint8_t  last_ncomp;
+    uint16_t last_sampling0;   // SOF sampling of component 0 (h << 4 | v)
 };
 
 MotionDecodeStats getMotionDecodeStats();

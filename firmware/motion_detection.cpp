@@ -21,11 +21,18 @@
 MotionDetector motionDetector;
 
 static volatile MotionDecodeStats g_decStats = {false, 0, 0, 0, 0, 0};
+// Why the DC decoder handed frames to tjpgd; written by the motion task only.
+static JpegDcFallbackStats g_dcFb;
 MotionDecodeStats getMotionDecodeStats() {
     MotionDecodeStats s;
     s.dc_active = g_decStats.dc_active; s.dc_ms = g_decStats.dc_ms;
     s.tjpgd_ms = g_decStats.tjpgd_ms; s.fallbacks = g_decStats.fallbacks;
     s.dc_frames = g_decStats.dc_frames; s.shadow_luma_diff = g_decStats.shadow_luma_diff;
+    // Torn reads across these fields are possible and acceptable for a diagnostic.
+    for (int i = 0; i < 4; i++) s.reason_counts[i] = g_dcFb.counts[i];
+    s.last_len = g_dcFb.lastLen; s.last_line = g_dcFb.lastLine;
+    s.last_marker = g_dcFb.lastMarker; s.last_ncomp = g_dcFb.lastNcomp;
+    s.last_sampling0 = g_dcFb.lastSampling[0];
     return s;
 }
 
@@ -253,6 +260,7 @@ bool MotionDetector::decodeAndSubsample(const uint8_t* jpeg, size_t jpeg_len,
             return true;
         }
         g_decStats.fallbacks = g_decStats.fallbacks + 1;
+        jpegDcStatsRecord(&g_dcFb, r, dc_work, dw, dh, decW, decH, jpeg_len, millis());
         static uint32_t lastLog = 0;
         if (lastLog == 0 || millis() - lastLog > 60000) {
             lastLog = millis();
