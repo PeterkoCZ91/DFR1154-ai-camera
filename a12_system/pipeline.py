@@ -93,6 +93,11 @@ RESIDENT_LOCK_QUERY_PAUSE_SECONDS = 30.0
 # within this many seconds (the lock's clock and ours may differ a little).
 OWN_COMMAND_LOG_LEAD_SECONDS = 5.0
 OWN_COMMAND_LOG_LAG_SECONDS = 40.0
+# The lock's clock estimate is sometimes 12-18 s off (three false "opened from
+# Home Assistant" notices on 2026-12-06/07 after face openings), which puts the
+# entry outside the window above. An opening reported while A12's own command is
+# this fresh on OUR clock is A12's own whatever the entry's time says.
+OWN_COMMAND_RECENT_SECONDS = 45.0
 
 
 def classify_frame_health(
@@ -756,8 +761,20 @@ class DetectionPipeline:
             return
         with self._own_unlock_commands_lock:
             commands = list(self._own_unlock_commands)
+        deltas = ", ".join(f"{at - sent:+.0f}s" for sent in commands[-3:]) or "none"
+        offset = getattr(getattr(self, "nuki_activity", None), "clock_offset", None)
         if any(-OWN_COMMAND_LOG_LEAD_SECONDS <= at - sent <= OWN_COMMAND_LOG_LAG_SECONDS for sent in commands):
             return
+        if any(0.0 <= time.time() - sent <= OWN_COMMAND_RECENT_SECONDS for sent in commands):
+            logging.info(
+                f"{self.log_prefix} Lock log opening by '{who}' counted as A12's own: entry minus own "
+                f"command [{deltas}], lock clock offset {offset}"
+            )
+            return
+        logging.info(
+            f"{self.log_prefix} Opening by '{who}' not matched to an own command: entry minus own "
+            f"command [{deltas}], lock clock offset {offset}"
+        )
         when = datetime.fromtimestamp(at).strftime("%H:%M:%S")
         logging.info(f"{self.log_prefix} Door opened from Home Assistant at {when} ({action})")
         self.db.log_event("unlock_external", who, 1.0)

@@ -909,3 +909,25 @@ def test_every_command_a12_sends_is_remembered_for_the_log_comparison(monkeypatc
     monkeypatch.setattr(pipeline, "ha_unlock", lambda *a, **kw: (True, "opening"))
     pipeline.DetectionPipeline._nuki_unlock_report(fake, "alice")
     assert len(fake._own_unlock_commands) == 1
+
+
+def test_an_opening_with_a_skewed_lock_clock_right_after_own_command_is_not_announced():
+    import time
+    from a12_system import pipeline
+
+    now = time.time()
+    # The lock's entry reads 18 s before A12's command (clock estimate off), but the
+    # command is 8 s old on our clock.
+    fake, events, sent = _announcing_pipeline(commands=[now - 8.0])
+    pipeline.DetectionPipeline._announce_lock_opening(fake, "NukiHub", "Unlatch", now - 26.0, True)
+    assert sent == [] and events == []
+
+
+def test_an_opening_long_after_own_command_with_skewed_entry_is_still_announced():
+    import time
+    from a12_system import pipeline
+
+    now = time.time()
+    fake, events, sent = _announcing_pipeline(commands=[now - 300.0])
+    pipeline.DetectionPipeline._announce_lock_opening(fake, "NukiHub", "Unlatch", now - 100.0, True)
+    assert len(sent) == 1
