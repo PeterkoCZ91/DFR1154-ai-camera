@@ -311,6 +311,8 @@ DEFAULT_CONFIG = {
     "home_assistant_token": None,
     "home_assistant_entity_id": "binary_sensor.security_doorbell",
     "ha_monitored_sensors": [],
+    "ha_outage_alert_enabled": True,
+    "ha_outage_alert_threshold_seconds": 1800.0,
     "debug_detection": False,
     "logging": {"level": "INFO"},
     "security": {
@@ -565,6 +567,8 @@ ENV_OVERRIDES = [
     ("HOME_ASSISTANT_TOKEN", "home_assistant_token", str),
     ("GROQ_API_KEY", "groq_api_key", str),
     ("NUKI_LOCK_ENTITY_ID", "nuki_lock_entity_id", str),
+    ("HA_OUTAGE_ALERT_ENABLED", "ha_outage_alert_enabled", _parse_bool),
+    ("HA_OUTAGE_ALERT_THRESHOLD_SECONDS", "ha_outage_alert_threshold_seconds", _parse_float),
     # Debug
     ("DEBUG_DETECTION", "debug_detection", _parse_bool),
     ("LOG_LEVEL", "logging.level", lambda v: v.upper()),

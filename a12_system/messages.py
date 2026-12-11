@@ -52,6 +52,10 @@ CZECH: dict[str, str] = {
     'ESP32 Power Warning: reason={} total_restarts={} poweron={} brownout={} uptime={}s': 'Varování o napájení ESP32: příčina={} restartů celkem={} zapnutí={} podpětí={} běží={}s',
     'A12 resource warning\nRAM: {}/{} MB ({}%)\nConsider reducing clip buffer or raising mem_limit in compose.': 'A12 varování o zdrojích\nRAM: {}/{} MB ({} %)\nZvaž zmenšení bufferu klipů nebo zvýšení mem_limit v compose.',
 
+    # __main__.py — Home Assistant outage alert (trigger sensor or lock)
+    'Home Assistant: {} is {} for over {} min.': 'Home Assistant: {} je {} už přes {} min.',
+    'Home Assistant: {} is back ({}).': 'Home Assistant: {} je zase v pořádku ({}).',
+
     # status_monitor.py — Nuki Hub watch
     'Nuki Hub has been silent for {} min: the door opens neither by face nor by /od.': '⚠️ Nuki Hub nehlásí už {} min: dveře teď neotevře obličej ani /od.',
     'Nuki Hub is answering again (out for {} min).': '✅ Nuki Hub zase odpovídá (výpadek {} min).',

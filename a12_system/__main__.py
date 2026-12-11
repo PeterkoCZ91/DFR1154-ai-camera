@@ -305,8 +305,21 @@ class Application:
                 self.db.log_event("ha_sensor", sensor_name, 1.0, entity_id)
                 force_yolo_event.set()
 
+        # Outage alert: one message when a trigger sensor or the lock stays
+        # unavailable past the threshold, one when it is back. critical=True so
+        # mute does not hide a door outage; a failed send is retried later.
+        def ha_outage_notify(kind, entity_id, state):
+            if kind == "down":
+                minutes = int(float(config.get("ha_outage_alert_threshold_seconds", 1800.0)) // 60)
+                msg = "Home Assistant: {} is {} for over {} min.".format(entity_id, state, minutes)
+            else:
+                msg = "Home Assistant: {} is back ({}).".format(entity_id, state)
+            return notifier.send_telegram(msg, critical=True) is not False
+
         if self.runtime_config.get("home_assistant_token"):
-            self.ha_monitor = HAMonitor(config, callback=ha_sensor_callback)
+            self.ha_monitor = HAMonitor(
+                config, callback=ha_sensor_callback, outage_callback=ha_outage_notify
+            )
             self.ha_monitor.start()
             logging.info(f"{log_prefix} HA Monitor started")
         else:
