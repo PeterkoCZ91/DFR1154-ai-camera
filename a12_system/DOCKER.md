@@ -106,6 +106,8 @@ cd a12_system
 docker compose -p a12_system_v2 ps
 docker compose -p a12_system_v2 logs -f a12
 docker compose -p a12_system_v2 restart a12
+# After editing config.env (or anything in env_file) use this instead of `restart`:
+docker compose -p a12_system_v2 up -d --force-recreate a12
 docker compose -p a12_system_v2 down
 ```
 
