@@ -156,19 +156,30 @@ def test_unauthorized_chat_id_rejection():
     msg_unauth = FakeMessage(text="/help", chat_id=99999)
     assert service._authorized(msg_unauth) is False
 
-    # Calling handler with unauthorized message should drop it
+    # Calling handler with unauthorized message should drop it. The only thing sent is
+    # ONE rate-limited alert to the *allowed* chat, never anything to the stranger.
     service.handle_help(msg_unauth)
-    assert len(bot.sent_messages) == 0
-
     service.handle_unlock(msg_unauth)
-    assert len(bot.sent_messages) == 0
-
     service.handle_lock(msg_unauth)
-    assert len(bot.sent_messages) == 0
-
     service.handle_photo(msg_unauth)
     assert len(bot.sent_photos) == 0
-    assert len(bot.sent_messages) == 0
+    assert [m["chat_id"] for m in bot.sent_messages] == ["12345"]
+    assert "99999" in bot.sent_messages[0]["text"]
+
+
+def test_unauthorized_alert_is_rate_limited_per_chat():
+    service, bot, _ = _make_service(chat_id="12345")
+    service._authorized(FakeMessage(text="/foto", chat_id=111))
+    service._authorized(FakeMessage(text="/foto", chat_id=111))
+    assert len(bot.sent_messages) == 1
+    # A different unknown chat gets its own alert
+    service._authorized(FakeMessage(text="/foto", chat_id=222))
+    assert len(bot.sent_messages) == 2
+    # After the interval the same chat alerts again
+    service._unauth_alerted["111"] -= service.UNAUTH_ALERT_INTERVAL_S + 1
+    service._authorized(FakeMessage(text="/foto", chat_id=111))
+    assert len(bot.sent_messages) == 3
+    assert all(m["chat_id"] == "12345" for m in bot.sent_messages)
 
 
 def test_allowed_chat_ids_formats():

@@ -108,6 +108,16 @@ class TelegramBotService:
 
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        # chat id -> monotonic time of the last "unauthorized chat" alert (rate limit)
+        self._unauth_alerted: dict[str, float] = {}
+
+        # Make a wrong or stale TELEGRAM_CHAT_ID visible at startup: how many chats may
+        # command the bot. (An empty set means every command is rejected.)
+        logging.info(
+            "Telegram: %d allowed chat id(s): %s",
+            len(self.allowed_chat_ids),
+            ", ".join(sorted(self.allowed_chat_ids)) or "none",
+        )
 
         if self.bot:
             self._register_handlers()
@@ -147,7 +157,36 @@ class TelegramBotService:
         logging.warning(
             f"Unauthorized Telegram access attempt rejected: chat_id={str_chat_id}, user_id={str_user_id}"
         )
+        self._alert_unauthorized(str_chat_id, str_user_id)
         return False
+
+    UNAUTH_ALERT_INTERVAL_S = 6 * 3600
+
+    def _alert_unauthorized(self, chat_id: Optional[str], user_id: Optional[str]) -> None:
+        """Tell the allowed chat(s) once in a while that a command from another chat was refused.
+
+        The usual cause is a new group whose id was never put in TELEGRAM_CHAT_ID (or
+        a container that kept the old value, see DOCKER.md). Without this the only trace is a
+        warning in the log and the people in the new chat just see a bot that ignores them.
+        The alert goes to the *allowed* chat only and is limited to one per chat id per
+        UNAUTH_ALERT_INTERVAL_S, so a stranger cannot make the bot spam.
+        """
+        if not self.bot or not self.allowed_chat_ids or not chat_id:
+            return
+        now = time.monotonic()
+        last = self._unauth_alerted.get(chat_id)
+        if last is not None and now - last < self.UNAUTH_ALERT_INTERVAL_S:
+            return
+        self._unauth_alerted[chat_id] = now
+        text = (
+            f"⚠️ Příkaz z chatu {chat_id} (uživatel {user_id}) byl odmítnut: chat není "
+            "uveden v TELEGRAM_CHAT_ID. Pro novou skupinu nastav TELEGRAM_CHAT_ID a "
+            "spusť A12 znovu přes docker compose up -d --force-recreate."
+        )
+        try:
+            self.bot.send_message(sorted(self.allowed_chat_ids)[0], text)
+        except Exception as e:  # alerting must never break command handling
+            logging.warning(f"Could not send unauthorized-chat alert: {e}")
 
     def _safe_reply(self, message, text: str) -> None:
         """Best-effort plain-text reply used from error paths."""
