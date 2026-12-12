@@ -2883,7 +2883,7 @@ class DetectionPipeline:
                 timestamp,
                 "",
                 label_folder,
-                send_telegram=True,
+                send_telegram=bool(self.runtime_config.get("security.animal_telegram", True)),
                 event_score=None,
             )
 

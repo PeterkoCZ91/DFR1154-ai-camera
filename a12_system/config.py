@@ -319,6 +319,8 @@ DEFAULT_CONFIG = {
         "mode": "MONITOR",
         "person_detection": True,
         "animal_detection": True,
+        # False keeps animal events, clips and MQTT but sends nothing to Telegram.
+        "animal_telegram": True,
         "require_sensor_confirmation": False,
         "sabotage_detection": False,
         "sabotage_timeout": 90.0,
@@ -419,6 +421,7 @@ ENV_OVERRIDES = [
     ("TELEGRAM_BOT_TOKEN", "telegram.token", str),
     ("TELEGRAM_CHAT_ID", "telegram.chat_id", str),
     ("TELEGRAM_MEDIA_MODE", "telegram.media_mode", str),
+    ("ANIMAL_TELEGRAM", "security.animal_telegram", _parse_bool),
     ("TELEGRAM_PREVIEW_SECONDS", "telegram.preview_seconds", _parse_int),
     ("TELEGRAM_PREVIEW_FPS", "telegram.preview_fps", _parse_int),
     ("TELEGRAM_PREVIEW_WIDTH", "telegram_preview_width", _parse_int),
