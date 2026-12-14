@@ -29,6 +29,9 @@ from datetime import datetime, timezone
 from typing import Callable, Iterable, Optional, Tuple
 
 OPENING_ACTIONS = frozenset({"unlatch", "unlock", "locknagounlatch", "lockngounlatch"})
+# Lock actions (the door going locked, by a phone's geofence, a button, auto-lock,
+# HA ...): logged for the record, they never open anything.
+LOCK_ACTIONS = frozenset({"lock", "locknago", "lockngo", "fulllock"})
 # An entry older than this is history (a retained log read after a restart),
 # not an opening worth telling anyone about.
 ANNOUNCE_MAX_AGE_SECONDS = 120.0
@@ -43,6 +46,7 @@ class NukiActivity:
         own_names: Iterable[str] = ("NukiHub",),
         on_opening: Optional[Callable[[str, str, float, bool], None]] = None,
         clock=time.time,
+        on_lock: Optional[Callable[[str, str, str, float, bool], None]] = None,
     ):
         # Openings A12 asked for go through Nuki Hub and carry its name; those
         # are A12's own and must not count as "someone else opened".
@@ -59,8 +63,12 @@ class NukiActivity:
         # Called once per new successful opening as (who, action, epoch,
         # is_own); the log repeats entries, so `index` says which are new.
         self.on_opening = on_opening
+        # Called once per new successful lock action as
+        # (who, action, trigger, epoch, is_own).
+        self.on_lock = on_lock
         self._clock = clock
         self._announced = deque(maxlen=64)
+        self._lock_announced = deque(maxlen=64)
         # Lock clock minus ours, in seconds; 0 until Nuki Hub reports it.
         self.clock_offset = 0.0
         self._clock_samples = deque(maxlen=CLOCK_SAMPLES)
@@ -110,11 +118,30 @@ class NukiActivity:
         # Only a payload that really is a log counts as the answer to a query.
         self.received_at = time.time() if received_at is None else received_at
         announce = []
+        locked = []
         for entry in entries:
             if not isinstance(entry, dict) or entry.get("type") != "LockAction":
                 continue
             action = str(entry.get("action", "")).replace(" ", "").lower()
             who = str(entry.get("authorizationName", "")).strip()
+            if action in LOCK_ACTIONS:
+                at = self._entry_time(entry)
+                index = entry.get("index")
+                if (
+                    at is not None
+                    and str(entry.get("completionStatus", "success")).lower() == "success"
+                    and isinstance(index, int)
+                    and not isinstance(index, bool)
+                    and abs(self._clock() - (at - self.clock_offset)) <= ANNOUNCE_MAX_AGE_SECONDS
+                ):
+                    with self._lock:
+                        if index not in self._lock_announced:
+                            self._lock_announced.append(index)
+                            locked.append((
+                                who or "?", entry.get("action", ""), str(entry.get("trigger", "")),
+                                at - self.clock_offset, who.lower() in self.own_names,
+                            ))
+                continue
             if action not in OPENING_ACTIONS:
                 continue
             at = self._entry_time(entry)
@@ -149,6 +176,12 @@ class NukiActivity:
                         f"{datetime.fromtimestamp(at).strftime('%H:%M:%S')}"
                     )
 
+        if self.on_lock is not None:
+            for item in locked:
+                try:
+                    self.on_lock(*item)
+                except Exception as e:
+                    logging.error(f"Nuki lock callback failed: {e}")
         if self.on_opening is not None:
             for item in announce:
                 try:

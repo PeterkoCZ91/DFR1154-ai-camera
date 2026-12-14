@@ -93,6 +93,13 @@ def _startup_message(config: dict, detector: Detector) -> str:
     )
 
 
+def _announce_guard_after_restart(pipeline, notifier) -> None:
+    """One line when guard mode survived the restart armed."""
+    guard = getattr(pipeline, "guard", None)
+    if guard is not None and guard.armed:
+        notifier.send_telegram("Guard mode is still on after the restart.", bypass_cooldown=True)
+
+
 class Application:
     """Main application orchestrator."""
 
@@ -376,6 +383,7 @@ class Application:
         if self.pipeline.flat_state.episode_active():
             startup_msg += "\nNote: low-detail image episode still active (low light is possible)."
         notifier.send_telegram(startup_msg, bypass_cooldown=True)
+        _announce_guard_after_restart(self.pipeline, notifier)
 
         idle_decode_fps = max(1, int(self.runtime_config.get("stream_idle_decode_fps", 2)))
         active_decode_fps = max(

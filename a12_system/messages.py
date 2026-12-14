@@ -32,6 +32,20 @@ CZECH: dict[str, str] = {
     '{} detected': 'Detekce: {}',
     '{} - local MP4 saved': '{} – MP4 uloženo lokálně',
 
+    # pipeline.py — guard mode
+    'Guard mode off': '🔓 Střežení vypnuto',
+    'Guard mode off: resident recognised ({})': '🔓 Střežení vypnuto: rozpoznán obyvatel ({})',
+    'Guard mode is still on after the restart.': '🛡️ Střežení je po restartu stále zapnuté.',
+    'Guard mode off: door unlocked': '🔓 Střežení vypnuto: dveře odemčeny',
+    'Guard mode off: resident recognised': '🔓 Střežení vypnuto: rozpoznán obyvatel',
+    'Guard mode is on: {} recognised, door not unlocked': '🛡️ Střežení je zapnuté: rozpoznán {}, dveře se neodemykají',
+    'Guard mode off: phone at home': '🔓 Střežení vypnuto: telefon doma',
+    'Guard mode: stranger at the door. Warning played.': '🚨 Střežení: cizí osoba před dveřmi. Hláška přehrána.',
+    'Guard mode: stranger at the door. Warning played recently.': '🚨 Střežení: cizí osoba před dveřmi. Hláška nedávno zazněla.',
+    'Guard mode: stranger at the door. The speaker is busy.': '🚨 Střežení: cizí osoba před dveřmi. Reproduktor je zaneprázdněn.',
+    'Guard mode: stranger at the door. The warning could not be played.': '🚨 Střežení: cizí osoba před dveřmi. ⚠️ Hlášku se nepodařilo přehrát.',
+    'Guard mode: stranger at the door. The speaker is not configured.': '🚨 Střežení: cizí osoba před dveřmi. Reproduktor není nastavený.',
+
     # pipeline.py — Nuki unlock and lock
     'Face recognised: {}. Latch opening confirmed.': '🔓 Rozpoznán: {}. Otevření střelky potvrzeno.',
     'Face recognised: {}. Latch opening confirmed ({} faces in view).': '🔓 Rozpoznán: {}. Otevření střelky potvrzeno (obličejů v záběru: {}).',

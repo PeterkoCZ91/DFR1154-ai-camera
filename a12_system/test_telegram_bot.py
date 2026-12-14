@@ -444,11 +444,12 @@ def test_service_start_registers_commands_menu():
     service, bot, _ = _make_service()
     service.start()
     try:
-        assert len(bot.registered_commands) == 7
+        assert len(bot.registered_commands) == 8
         expected = [
             ("od", "🔓 Odemknout dveře (střelka)"),
             ("za", "🔒 Zamknout dveře"),
             ("foto", "📷 Aktuální snímek z kamery"),
+            ("st", "🛡️ Střežení zap/vyp"),
             ("stav", "📊 Celkový stav systému"),
             ("mute", "🔕 Ztišit notifikace"),
             ("unmute", "🔔 Obnovit notifikace"),
@@ -520,6 +521,54 @@ def test_registered_command_aliases():
     lock_cmds = next(cmds for cmds in commands_map if "lock" in cmds)
     assert set(lock_cmds) == {"lock", "zamknout", "za"}
     assert commands_map[lock_cmds] == service.handle_lock
+
+    guard_cmds = next(cmds for cmds in commands_map if "st" in cmds)
+    assert set(guard_cmds) == {"st", "stezit", "strezit"}
+    assert commands_map[guard_cmds] == service.handle_guard
+
+
+class _StubGuard:
+    def __init__(self, speaker_configured=True):
+        self.armed = False
+        self.speaker_configured = speaker_configured
+
+    def toggle(self):
+        self.armed = not self.armed
+        return self.armed
+
+
+def test_st_toggles_and_replies_with_state():
+    guard = _StubGuard()
+    service, bot, _ = _make_service(pipeline=MagicMock(guard=guard))
+    service.handle_guard(FakeMessage(text="/st"))
+    assert guard.armed is True
+    assert "Střežím" in bot.sent_messages[-1]["text"]
+    service.handle_guard(FakeMessage(text="/st"))
+    assert guard.armed is False
+    assert "Střežení vypnuto" in bot.sent_messages[-1]["text"]
+
+
+def test_st_from_unauthorized_chat_does_nothing_to_state():
+    guard = _StubGuard()
+    service, bot, _ = _make_service(pipeline=MagicMock(guard=guard))
+    service.handle_guard(FakeMessage(text="/st", chat_id=99999))
+    assert guard.armed is False
+    assert all("Střež" not in m["text"] for m in bot.sent_messages)
+
+
+def test_st_warns_when_speaker_not_configured():
+    guard = _StubGuard(speaker_configured=False)
+    service, bot, _ = _make_service(pipeline=MagicMock(guard=guard))
+    service.handle_guard(FakeMessage(text="/st"))
+    assert guard.armed is True
+    assert "Reproduktor není nastavený" in bot.sent_messages[-1]["text"]
+
+
+def test_st_without_guard_reports_unavailable():
+    for pipeline in (None, MagicMock(guard=None)):
+        service, bot, _ = _make_service(pipeline=pipeline)
+        service.handle_guard(FakeMessage(text="/st"))
+        assert "Střežení není v systému dostupné" in bot.sent_messages[-1]["text"]
 
 
 def test_send_telegram_passes_reply_markup():

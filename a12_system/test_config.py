@@ -356,3 +356,27 @@ def test_dry_run_typo_keeps_dry_run(monkeypatch, tmp_path):
     cfg = load_config(str(tmp_path))
     assert cfg["face_unlock"]["dry_run"] is True
     assert cfg["face_unlock"]["groq_may_unlock"] is False
+
+
+def test_guard_defaults():
+    guard = DEFAULT_CONFIG["guard"]
+    assert guard["volume"] == 80
+    assert guard["cooldown_seconds"] == 300.0
+    assert guard["speaker_url"] is None
+    assert guard["speaker_password"] is None
+
+
+def test_guard_env_keys_are_loaded(monkeypatch, tmp_path):
+    monkeypatch.setenv("GUARD_SPEAKER_URL", "http://speaker.invalid")
+    monkeypatch.setenv("GUARD_SPEAKER_USER", "guard")
+    monkeypatch.setenv("GUARD_SPEAKER_PASSWORD", "placeholder-pw")
+    monkeypatch.setenv("GUARD_WAV_PATH", "/data/prvni_kontakt.wav")
+    monkeypatch.setenv("GUARD_VOLUME", "55")
+    monkeypatch.setenv("GUARD_COOLDOWN_SECONDS", "42.5")
+    guard = load_config(str(tmp_path))["guard"]
+    assert guard["speaker_url"] == "http://speaker.invalid"
+    assert guard["speaker_user"] == "guard"
+    assert guard["speaker_password"] == "placeholder-pw"
+    assert guard["wav_path"] == "/data/prvni_kontakt.wav"
+    assert guard["volume"] == 55 and isinstance(guard["volume"], int)
+    assert guard["cooldown_seconds"] == 42.5

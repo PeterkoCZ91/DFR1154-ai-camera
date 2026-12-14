@@ -931,3 +931,45 @@ def test_an_opening_long_after_own_command_with_skewed_entry_is_still_announced(
     fake, events, sent = _announcing_pipeline(commands=[now - 300.0])
     pipeline.DetectionPipeline._announce_lock_opening(fake, "NukiHub", "Unlatch", now - 100.0, True)
     assert len(sent) == 1
+
+
+def test_lock_action_in_the_log_is_reported_once_with_its_trigger():
+    from a12_system.nuki_log import NukiActivity
+    import json as _json
+    now = 1_700_000_000.0
+    seen = []
+    activity = NukiActivity(on_lock=lambda *a: seen.append(a), clock=lambda: now)
+    from datetime import datetime, timezone
+    t = datetime.fromtimestamp(now - 5, tz=timezone.utc)
+    entry = {
+        "index": 7, "authorizationName": "Phone", "type": "LockAction", "action": "Lock",
+        "trigger": "system", "completionStatus": "success",
+        "timeYear": t.year, "timeMonth": t.month, "timeDay": t.day,
+        "timeHour": t.hour, "timeMinute": t.minute, "timeSecond": t.second,
+    }
+    payload = _json.dumps([entry])
+    activity.observe(payload)
+    activity.observe(payload)      # the log repeats itself
+    assert len(seen) == 1
+    who, action, trigger, at, own = seen[0]
+    assert (who, action, trigger, own) == ("Phone", "Lock", "system", False)
+    assert abs(at - (now - 5)) < 1
+
+
+def test_old_or_failed_lock_entries_are_not_reported():
+    from a12_system.nuki_log import NukiActivity
+    import json as _json
+    from datetime import datetime, timezone
+    now = 1_700_000_000.0
+    seen = []
+    activity = NukiActivity(on_lock=lambda *a: seen.append(a), clock=lambda: now)
+
+    def entry(index, age, status):
+        t = datetime.fromtimestamp(now - age, tz=timezone.utc)
+        return {"index": index, "authorizationName": "Phone", "type": "LockAction", "action": "Lock",
+                "trigger": "system", "completionStatus": status,
+                "timeYear": t.year, "timeMonth": t.month, "timeDay": t.day,
+                "timeHour": t.hour, "timeMinute": t.minute, "timeSecond": t.second}
+
+    activity.observe(_json.dumps([entry(1, 3600, "success"), entry(2, 5, "failed")]))
+    assert seen == []

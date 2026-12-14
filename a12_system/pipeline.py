@@ -38,6 +38,7 @@ from .sharp_frame import (
     sharpness_score,
     summarise_check,
 )
+from .guard_mode import GuardMode
 from .face_quality import QualityPolicy, quality_reasons
 from .face_window import FaceUnlockWindow
 from .nuki_log import NukiActivity
@@ -264,6 +265,13 @@ def box_iou(first, second) -> float | None:
     return intersection / union if union > 0 else 0.0
 
 
+# At most one guard Telegram per this many seconds; the spoken warning has its own cooldown.
+GUARD_NOTICE_SECONDS = 60.0
+_GUARD_NOTICE_LOCK = threading.Lock()
+# How often an armed guard asks the presence gate whether the phone is home.
+GUARD_PRESENCE_SECONDS = 30.0
+
+
 def _send_opening_notice_async(notifier, log_prefix, text, media_path):
     """Send the "door opened" Telegram on its own thread.
 
@@ -305,6 +313,39 @@ class JpegFrames(Sequence):
         if isinstance(index, slice):
             return JpegFrames(self._jpegs[index])
         return cv2.imdecode(np.frombuffer(self._jpegs[index], np.uint8), cv2.IMREAD_COLOR)
+
+
+def _guard_auto_disarm(self, reason: str, name: str = "") -> None:
+    """An authorised person is here: switch guard mode off and say so.
+
+    Idempotent; only the call that actually changes the state notifies.
+    The Telegram goes out on its own thread and its failure is swallowed.
+    """
+    try:
+        guard = getattr(self, "guard", None)
+        if guard is None or not guard.disarm(reason):
+            return
+    except Exception:
+        logging.exception(f"{getattr(self, 'log_prefix', '')} Guard auto-disarm failed")
+        return
+    if reason == "resident recognised" and name:
+        text = "Guard mode off: resident recognised ({})".format(name)
+    elif reason == "resident recognised":
+        text = "Guard mode off: resident recognised"
+    elif reason == "door unlocked":
+        text = "Guard mode off: door unlocked"
+    elif reason == "phone at home":
+        text = "Guard mode off: phone at home"
+    else:
+        text = "Guard mode off"
+
+    def run():
+        try:
+            self.notifier.send_telegram(text, bypass_cooldown=True, critical=True)
+        except Exception:
+            logging.exception(f"{getattr(self, 'log_prefix', '')} Guard disarm Telegram failed")
+
+    threading.Thread(target=run, name="guard-disarm", daemon=True).start()
 
 
 class DetectionPipeline:
@@ -499,7 +540,9 @@ class DetectionPipeline:
         # Written by the unlock worker, read by the MQTT thread.
         self._own_unlock_commands: deque = deque(maxlen=16)
         self._own_unlock_commands_lock = threading.Lock()
-        self.nuki_activity = NukiActivity(own_lock_names or [], on_opening=self._announce_lock_opening)
+        self.nuki_activity = NukiActivity(
+            own_lock_names or [], on_opening=self._announce_lock_opening, on_lock=self._record_lock_action,
+        )
         self._last_lock_query_at = 0.0
         self._last_manual_open_at = 0.0
         # Built from face_unlock.* by _face_unlock_window(), after the HA
@@ -519,6 +562,8 @@ class DetectionPipeline:
         self._face_budget_base = (0, 0)
         # One door action at a time; held by the worker until HA has answered.
         self._door_busy = threading.Lock()
+
+        self.guard = self._build_guard(runtime_config)
 
         # Groq vision face recognition (optional, off without GROQ_API_KEY)
         self.groq_vision = None
@@ -685,6 +730,7 @@ class DetectionPipeline:
             # The value is the lock's answer time, for the daily summary. Rows
             # written before 2026-11-03 hold a flat 1.0 there instead.
             self.db.log_event("unlock", name, round(answered, 2))
+            _guard_auto_disarm(self, "door unlocked")
             if not manual:
                 # Only a face verdict earns the mute; a phone button says
                 # nothing about who is walking in behind the opener.
@@ -752,11 +798,27 @@ class DetectionPipeline:
         with self._own_unlock_commands_lock:
             self._own_unlock_commands.append(time.time())
 
+    def _record_lock_action(self, who, action, trigger, at, own):
+        """Keep a record of every lock action the lock's own log shows, who
+        or what caused it included (a phone's geofence, a button, auto-lock,
+        Home Assistant). Nothing is announced: this is history, so that "did
+        it lock when I left?" has an answer. A12's own `/za` shows here too,
+        under the Nuki Hub name."""
+        when = datetime.fromtimestamp(at).strftime("%H:%M:%S")
+        logging.info(
+            f"{self.log_prefix} Nuki log: {action} by '{who}' trigger={trigger or '-'} at {when}"
+        )
+        label = f"{who} ({trigger})" if trigger else who
+        self.db.log_event("lock_seen", label, 1.0)
+
     def _announce_lock_opening(self, who, action, at, own):
         """Tell Telegram about a door opening nobody here asked for. Home
         Assistant buttons and automations unlock through Nuki Hub, so their
         entries carry the same name as A12's own; those A12 did not command
         itself are the news. Phones and the like are not announced."""
+        # Any confirmed recent opening (phone, keypad, fob, HA) means somebody
+        # authorised is at the door.
+        _guard_auto_disarm(self, "door unlocked")
         if not own:
             return
         with self._own_unlock_commands_lock:
@@ -977,6 +1039,29 @@ class DetectionPipeline:
             )
         return opened is not None
 
+    def _guard_block_face_unlock(self, check, window, now: float) -> None:
+        """Log (and, for a resident match, announce once a minute) a blocked unlock."""
+        matched = check.is_resident and check.lead_name in window.allowed_names
+        logging.info(
+            f"{self.log_prefix} Face unlock blocked: guard mode is on "
+            f"(lead={check.lead_name or '-'} matched={'yes' if matched else 'no'})"
+        )
+        if not matched:
+            return
+        last = getattr(self, "_guard_face_notice_at", None)
+        if last is not None and now - last < GUARD_NOTICE_SECONDS:
+            return
+        self._guard_face_notice_at = now
+        text = "Guard mode is on: {} recognised, door not unlocked".format(check.lead_name)
+
+        def run():
+            try:
+                self.notifier.send_telegram(text, bypass_cooldown=True, critical=True)
+            except Exception:
+                logging.exception(f"{self.log_prefix} Guard face notice failed")
+
+        threading.Thread(target=run, daemon=True).start()
+
     def _maybe_unlock_for_face(self, face, check=None) -> None:
         """Open the door for an enrolled resident, or say what it would have done.
 
@@ -992,6 +1077,12 @@ class DetectionPipeline:
         if window is None:
             return
         now = time.time()
+        # Guard mode means nobody is home: a face is not enough to open the door.
+        # Fail closed, and tell the chat when the face matched a resident.
+        guard = getattr(self, "guard", None)
+        if guard is not None and guard.armed:
+            self._guard_block_face_unlock(check, window, now)
+            return
         # Only on request: have the lock's log fresh by the time a face
         # confirms, in case their phone is opening the door right now. Off by
         # default because the first check of an approach is usually a far or
@@ -1498,6 +1589,7 @@ class DetectionPipeline:
         self.shared_state["last_frame"] = time.time()
 
         current_time = time.time()
+        self._guard_poll_presence(current_time)
 
         # Heartbeat logging
         if current_time - self.last_heartbeat > self.heartbeat_interval:
@@ -2213,6 +2305,114 @@ class DetectionPipeline:
         self._sharp_face_row = (None, 0.0)
         self._sharp_on_warned = False
 
+    def _build_guard(self, runtime_config):
+        """Guard mode ("strezeni"); None when it cannot even be constructed."""
+        try:
+            cfg = runtime_config.get("guard") or {}
+            def get(key, default=None):
+                return runtime_config.get(f"guard.{key}", cfg.get(key, default))
+
+            base = os.environ.get("A12_DATA_DIR", "") or "."
+            return GuardMode(
+                os.path.join(base, "guard_state.json"),
+                get("speaker_url") or "",
+                get("speaker_user") or "",
+                get("speaker_password") or "",
+                get("wav_path") or "",
+                self._guard_volume(get("volume", 80)),
+                float(get("cooldown_seconds", 300.0) or 0.0),
+            )
+        except Exception:
+            logging.exception(f"{self.log_prefix} Guard mode unavailable")
+            return None
+
+    @staticmethod
+    def _guard_volume(value) -> int:
+        """0 is a valid (silent) volume; anything unusable falls back to 80."""
+        try:
+            return max(0, min(100, int(value)))
+        except (TypeError, ValueError):
+            return 80
+
+    def _guard_auto_disarm(self, reason: str, name: str = "") -> None:
+        """An authorised person is here: switch guard mode off and say so."""
+        _guard_auto_disarm(self, reason, name)
+
+    def _guard_poll_presence(self, now: float) -> None:
+        """While armed, notice the owner's phone coming home (at most every 30 s).
+
+        The HA call runs on its own thread so the frame loop never waits on it.
+        """
+        guard = getattr(self, "guard", None)
+        gate = getattr(self, "presence_gate", None)
+        if guard is None or gate is None:
+            return
+        if not guard.armed:
+            self._guard_phone_home_prev = None
+            return
+        last = getattr(self, "_guard_presence_at", None)
+        if last is not None and now - last < GUARD_PRESENCE_SECONDS:
+            return
+        self._guard_presence_at = now
+
+        def run():
+            try:
+                present, _reason = gate.allows()
+                present = bool(present)
+            except Exception:
+                logging.exception(f"{self.log_prefix} Guard presence check failed")
+                present = False
+            prev = getattr(self, "_guard_phone_home_prev", None)
+            self._guard_phone_home_prev = present
+            # Only the arrival (away -> home) disarms; a phone that was already
+            # home when the guard was armed is the owner's choice.
+            if prev is False and present:
+                self._guard_auto_disarm("phone at home")
+
+        threading.Thread(target=run, name="guard-presence", daemon=True).start()
+
+    def _guard_react(self, media_path: str) -> None:
+        """Unknown person while armed: play the warning and tell Telegram.
+
+        Runs on its own thread; neither the speaker nor the upload may hold
+        the detection loop. A failed warning never stops the Telegram.
+        """
+        guard = getattr(self, "guard", None)
+        if guard is None or not guard.armed:
+            return
+        def run():
+            if not guard.armed:
+                return
+            try:
+                result = guard.play_warning()
+            except Exception:
+                logging.exception(f"{self.log_prefix} Guard warning failed")
+                result = "failed"
+            if result == "played":
+                text = "Guard mode: stranger at the door. Warning played."
+            elif result == "cooldown":
+                text = "Guard mode: stranger at the door. Warning played recently."
+            elif result == "busy":
+                text = "Guard mode: stranger at the door. The speaker is busy."
+            elif result == "not_configured":
+                text = "Guard mode: stranger at the door. The speaker is not configured."
+            else:
+                text = "Guard mode: stranger at the door. The warning could not be played."
+            with _GUARD_NOTICE_LOCK:
+                now = time.monotonic()
+                last = getattr(self, "_guard_notice_at", None)
+                if last is not None and now - last < GUARD_NOTICE_SECONDS:
+                    return
+                self._guard_notice_at = now
+            try:
+                self.notifier.send_telegram(
+                    text, media_path=media_path, bypass_cooldown=True, critical=True,
+                )
+            except Exception:
+                logging.exception(f"{self.log_prefix} Guard Telegram failed")
+
+        threading.Thread(target=run, name="guard-react", daemon=True).start()
+
     def _load_face_shadow(self, face_cfg: dict):
         """The ArcFace second opinion, or None when it is not configured or
         does not load. It only writes into the log, so failing is harmless."""
@@ -2653,10 +2853,15 @@ class DetectionPipeline:
                     continue
 
             audit_outcome = "recorded_and_notified" if should_notify else "recorded_local_only"
-            if should_notify and self._suppress_after_unlock_active():
+            unlock_muted = self._suppress_after_unlock_active()
+            if should_notify and unlock_muted:
                 should_notify = False
                 audit_outcome = "suppressed_after_unlock"
                 logging.info("Person alert muted: resident opened the door moments ago")
+            guard_fires = (
+                should_notify and not unlock_muted
+                and not (face is not None and face.is_resident)
+            )
             audit_id = self._log_decision_audit(
                 audit_context, confirmation_streak, sensor_confirmed, active_sensors, event_score,
                 audit_outcome,
@@ -2685,6 +2890,8 @@ class DetectionPipeline:
                 if face.is_resident and face.name in whitelist:
                     skip_telegram = True
                     logging.info(f"Known person: {face.name} - Telegram skipped")
+                # A recognised resident never disarms the guard: it ends only
+                # via /st, the phone arriving or a confirmed lock opening.
 
             # Save & notify
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -2705,12 +2912,16 @@ class DetectionPipeline:
 
             if groq_deferred:
                 self._submit_groq_job(
-                    frame, display_label, timestamp, label_folder, should_notify, event_score
+                    frame, display_label, timestamp, label_folder, should_notify, event_score,
+                    guard_media=jpg_path if guard_fires else "",
                 )
                 continue
 
             if skip_telegram:
                 continue
+
+            if guard_fires:
+                self._guard_react(jpg_path)
 
             self._queue_notification(
                 display_label,
@@ -2722,18 +2933,20 @@ class DetectionPipeline:
             )
 
     def _submit_groq_job(self, frame, display_label, timestamp, label_folder,
-                         send_telegram, event_score) -> None:
+                         send_telegram, event_score, guard_media="") -> None:
         """Hand the Groq lookup to its worker so the frame callback never waits on HTTPS.
 
         One worker, FIFO, bounded queue: notifications keep their order. When
         the queue is full the lookup is skipped and the alert goes out unnamed
         rather than being lost.
         """
-        job = (frame, display_label, timestamp, label_folder, send_telegram, event_score)
+        job = (frame, display_label, timestamp, label_folder, send_telegram, event_score, guard_media)
         try:
             self._groq_queue.put_nowait(job)
         except queue.Full:
             logging.warning(f"{self.log_prefix} Groq queue full - notifying without face lookup")
+            if guard_media:
+                self._guard_react(guard_media)
             self._queue_notification(
                 display_label, timestamp, "", label_folder,
                 send_telegram=send_telegram, event_score=event_score,
@@ -2750,13 +2963,15 @@ class DetectionPipeline:
             except Exception:
                 logging.exception(f"{self.log_prefix} Groq job failed")
                 try:
-                    _f, label, ts, folder, send, score = job
+                    _f, label, ts, folder, send, score, gmedia = job
+                    if gmedia:
+                        self._guard_react(gmedia)
                     self._queue_notification(label, ts, "", folder, send_telegram=send, event_score=score)
                 except Exception:
                     logging.exception(f"{self.log_prefix} Groq fallback notification failed")
 
     def _run_groq_job(self, frame, display_label, timestamp, label_folder,
-                      send_telegram, event_score) -> None:
+                      send_telegram, event_score, guard_media="") -> None:
         person_name = ""
         skip_telegram = False
         gname, gconf, gdecision = self.groq_vision.identify(frame)
@@ -2782,6 +2997,8 @@ class DetectionPipeline:
 
         if skip_telegram:
             return
+        if guard_media and gdecision not in ("auto", "cooldown"):
+            self._guard_react(guard_media)
         self._queue_notification(
             display_label, timestamp, person_name, label_folder,
             send_telegram=send_telegram, event_score=event_score,

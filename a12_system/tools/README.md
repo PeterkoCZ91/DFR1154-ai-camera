@@ -11,6 +11,48 @@ than the newest one, the score delta, and how often it would have crossed
 python3 a12_system/tools/face_shadow_report.py a12.log a12.log.1 [--min-score 0.60]
 ```
 
+## face_score_report.py — Face Scores Before and After a Change
+
+Reads `Face check:` lines and summarises resident match scores, optionally split
+at a moment (for example a camera resolution change), so the two periods can be
+compared side by side.
+
+```bash
+python3 a12_system/tools/face_score_report.py a12.log a12.log.1 --split "2026-11-19 09:00"
+```
+
+## triage_screenshots.py — Hard-Angle Face Samples
+
+Scans `screenshots/misses` and `screenshots/candidates` for resident faces the
+gallery scores only weakly, then copies a diverse selection aside with a contact
+sheet for a human to review. Read-only on the source images and the gallery;
+nothing is deleted or moved. Run it inside the container, single-threaded:
+
+```bash
+docker exec -e TRIAGE_NAMES=alice,bob <container> nice -n 19 python3 /data/triage_screenshots.py scan
+docker exec -e TRIAGE_NAMES=alice,bob <container> python3 /data/triage_screenshots.py select
+```
+
+`scan` is resumable (it appends to a JSONL file).
+
+## disk_alert.sh — Disk Usage Alert (systemd timer)
+
+Sends a Telegram message through the A12 bot (`TELEGRAM_BOT_TOKEN` /
+`TELEGRAM_CHAT_ID` from `config.env`) when the host disk fills: warning at 80 %,
+critical at 90 %, escalation at once, the same level repeated at most every 24 h,
+and a recovery message below 77 %. Thresholds, paths and `DRY_RUN=1` are
+environment variables at the top of the script.
+
+```bash
+sudo install -m 755 a12_system/tools/disk_alert.sh /usr/local/sbin/a12-disk-alert.sh
+sudo install -m 644 a12_system/tools/a12-disk-alert.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now a12-disk-alert.timer
+# test without sending; a separate STATE_DIR keeps the test out of the real state
+sudo DRY_RUN=1 WARN=1 STATE_DIR=/tmp/a12-disk-alert-test /usr/local/sbin/a12-disk-alert.sh
+```
+
+The messages are in Czech.
+
 ## evaluate_face_unlock.py — Offline Quality and Confirmation Replay
 
 Runs on a **copy** of saved `face_debug/*.jpg`, the two ONNX face models,

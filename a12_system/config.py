@@ -291,6 +291,15 @@ DEFAULT_CONFIG = {
     # Mute person alerts this long after a confirmed face opening for a
     # resident, unless a stranger verdict followed. 0 disables.
     "occupant_suppress_after_unlock_seconds": 120.0,
+    # Guard mode: play a WAV on a network speaker on first contact.
+    "guard": {
+        "speaker_url": None,
+        "speaker_user": None,
+        "speaker_password": None,
+        "wav_path": None,
+        "volume": 80,
+        "cooldown_seconds": 300.0,
+    },
     # Learning data: person media and candidate snapshots outlive the 2-day
     # media sweep so 30-day-old audit rows still have their images.
     "person_media_retention_days": 30,
@@ -558,6 +567,12 @@ ENV_OVERRIDES = [
     ("EVENTS_RETENTION_DAYS", "events_retention_days", _parse_float),
     ("EVENTS_NOISE_RETENTION_DAYS", "events_noise_retention_days", _parse_float),
     ("OCCUPANT_SUPPRESS_AFTER_UNLOCK_SECONDS", "occupant_suppress_after_unlock_seconds", _parse_float),
+    ("GUARD_SPEAKER_URL", "guard.speaker_url", str),
+    ("GUARD_SPEAKER_USER", "guard.speaker_user", str),
+    ("GUARD_SPEAKER_PASSWORD", "guard.speaker_password", str),
+    ("GUARD_WAV_PATH", "guard.wav_path", str),
+    ("GUARD_VOLUME", "guard.volume", _parse_int),
+    ("GUARD_COOLDOWN_SECONDS", "guard.cooldown_seconds", _parse_float),
     ("PERSON_MEDIA_RETENTION_DAYS", "person_media_retention_days", _parse_float),
     ("CANDIDATE_SNAPSHOT_ENABLED", "candidate_snapshot_enabled", _parse_bool),
     ("CANDIDATE_SNAPSHOT_MIN_INTERVAL_SECONDS", "candidate_snapshot_min_interval_seconds", _parse_float),

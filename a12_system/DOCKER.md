@@ -57,6 +57,25 @@ The model is mounted into the container as `/data/yolo11n.onnx`; runtime config 
 Do not commit runtime secrets, logs, databases, screenshots, model weights, or face encodings.
 
 
+## Guard Mode Speaker (optional)
+
+`/st` in the Telegram chat turns guard mode on or off. While it is on, an unknown person plays
+a WAV on a network speaker (the DFR1154 board, `POST /speaker-play`). Put the WAV inside the
+data directory (it is mounted at `/data` in the container) and set in `config.env`:
+
+```
+GUARD_SPEAKER_URL=http://speaker.example
+GUARD_SPEAKER_USER=...
+GUARD_SPEAKER_PASSWORD=...
+GUARD_WAV_PATH=/data/prvni_kontakt.wav
+GUARD_VOLUME=80
+GUARD_COOLDOWN_SECONDS=300
+```
+
+The WAV must be PCM, mono, 16 bit, 16 kHz (`ffmpeg -i in.mp3 -ar 16000 -ac 1 -c:a pcm_s16le out.wav`).
+Without a speaker, guard mode still sends the Telegram message. Recreate the container after
+editing `config.env` (restart does not reload `env_file`).
+
 ## Multiple Camera Instances
 
 The recommended first step for a second ESP32/DFR1154 camera is to run the same A12 image twice with separate runtime directories. Do not copy the Python scripts.

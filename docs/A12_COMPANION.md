@@ -189,8 +189,26 @@ restart) are ignored, and openings by phones are not announced.
 **Interactive Telegram Bot:**
 - Running on the server via `TelegramBotService` (no ESP32 TLS polling or memory fragmentation).
 - Commands & Aliases: `/photo` / `/foto` (live frame capture), `/unlock` / `/odemknout` / `/od` (instant Nuki unlatch via HA `lock.open`), `/lock` / `/zamknout` / `/za` (Nuki door lock via HA `lock.lock`), `/status` / `/stav` (system & stream overview), `/mute [min]` / `/unmute`. Face enrolment is not offered in chat: a photo sent through Telegram does not match what the door camera sees, so enrol with `a12 enroll` from camera frames.
+- Guard mode: `/st` (aliases `/stezit`, `/strezit`) toggles it, see [Guard mode](#guard-mode-st).
 - Command Menu Picker: Automatically registers the command list in the Telegram client UI via the `set_my_commands` API upon bot startup.
 - Inline Action Buttons: Visitor and stranger notifications include `[ 🔓 Unlock ]` and `[ 🔕 Mute 15m ]` with one-tap confirmation.
+
+## Guard mode (`/st`)
+
+`/st` in the allowed Telegram chat arms or disarms guarding. The state is kept in `guard_state.json` in the data directory and survives a restart; after a restart with guarding on, A12 says so in the chat. `/stav` shows the current state.
+
+While armed, a person who is not a recognised resident (and is not muted by an unlock or `/mute`) triggers, in a background thread:
+
+1. the WAV from `GUARD_WAV_PATH` on the speaker (`POST /speaker-play`), at most once per `GUARD_COOLDOWN_SECONDS` (default 300). The cooldown starts only when the camera accepts the clip (HTTP 202); a speaker that is already playing (409) does not start it,
+2. a Telegram message (`🚨 …`) with the result, at most one per minute.
+
+A detection that A12 would not notify about anyway (for example a low score or the notification cooldown) does not trigger it.
+
+**Guarding switches itself off** when someone legitimately arrives: a confirmed Nuki opening or the phone presence entity going from away to home (checked every 30 s; the baseline is taken when you arm, so arming while the phone still reads "home" does not disarm at once). A recognised resident does **not** disarm it: while armed, face unlock is blocked (one Telegram notice instead of an unlock) and no warning is played for a resident. Arm it again with `/st` when you leave.
+
+Configuration lives in `config.env` (`GUARD_SPEAKER_URL/USER/PASSWORD`, `GUARD_WAV_PATH`, `GUARD_VOLUME`, `GUARD_COOLDOWN_SECONDS`); see [`a12_system/DOCKER.md`](../a12_system/DOCKER.md#guard-mode-speaker-optional). Use the speaker's IP address in `GUARD_SPEAKER_URL` and reserve it in the router: `.local` names often do not resolve inside a container. Without a speaker the Telegram message is still sent. A speaker error or timeout never blocks detection.
+
+Guard mode does not touch the Nuki lock or its auto-lock; locking when you leave stays with Home Assistant/Nuki.
 
 **Shared YOLO scorer (optional, opt-in)**
 

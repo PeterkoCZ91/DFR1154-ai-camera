@@ -265,6 +265,10 @@ class TelegramBotService:
             commands=["lock", "zamknout", "za"],
         )
         self.bot.register_message_handler(
+            self.handle_guard,
+            commands=["st", "stezit", "strezit"],
+        )
+        self.bot.register_message_handler(
             self.handle_status,
             commands=["status", "stav"],
         )
@@ -298,6 +302,7 @@ class TelegramBotService:
             cmd_cls("od", "🔓 Odemknout dveře (střelka)"),
             cmd_cls("za", "🔒 Zamknout dveře"),
             cmd_cls("foto", "📷 Aktuální snímek z kamery"),
+            cmd_cls("st", "🛡️ Střežení zap/vyp"),
             cmd_cls("stav", "📊 Celkový stav systému"),
             cmd_cls("mute", "🔕 Ztišit notifikace"),
             cmd_cls("unmute", "🔔 Obnovit notifikace"),
@@ -321,6 +326,7 @@ class TelegramBotService:
                 "📷 `/photo`, `/foto` - Aktuální snímek z kamery\n"
                 "🔓 `/unlock`, `/odemknout`, `/od` - Odemknout vchodové dveře (Nuki)\n"
                 "🔒 `/lock`, `/zamknout`, `/za` - Zamknout vchodové dveře (Nuki)\n"
+                "🛡️ `/st`, `/stezit` - Zapnout/vypnout střežení (hláška na cizí osobu)\n"
                 "📊 `/status`, `/stav` - Zobrazit celkový stav systému\n"
                 "🔕 `/mute [minuty]` - Ztišit notifikace na danou dobu (výchozí 15 min)\n"
                 "🔔 `/unmute` - Zrušit ztišení a obnovit notifikace\n"
@@ -426,6 +432,28 @@ class TelegramBotService:
             logging.error(f"Error handling /lock: {e}")
             self._safe_reply(message, "⚠️ Požadavek na zamknutí se nepodařilo zpracovat.")
 
+    def handle_guard(self, message) -> None:
+        """Handle /st, /stezit and /strezit: toggle guard mode."""
+        try:
+            if not self._authorized(message):
+                return
+
+            chat_id, _ = self._get_chat_and_user_id(message)
+            guard = getattr(self.pipeline, "guard", None) if self.pipeline else None
+            if guard is None:
+                self.bot.send_message(chat_id, "⚠️ Střežení není v systému dostupné.")
+                return
+            if guard.toggle():
+                text = "🛡️ Střežím. Cizí osoba spustí hlášku a upozornění."
+                if not getattr(guard, "speaker_configured", True):
+                    text += "\n⚠️ Reproduktor není nastavený, budu hlásit jen Telegramem."
+            else:
+                text = "🔓 Střežení vypnuto."
+            self.bot.send_message(chat_id, text)
+        except Exception as e:
+            logging.error(f"Error handling /st: {e}")
+            self._safe_reply(message, "⚠️ Požadavek na střežení se nepodařilo zpracovat.")
+
     def handle_status(self, message) -> None:
         """Handle /status and /stav commands."""
         try:
@@ -491,6 +519,9 @@ class TelegramBotService:
                 f"• Poslední událost: {last_event_str}\n"
                 f"• Notifikace: {mute_str}"
             )
+            guard = getattr(self.pipeline, "guard", None) if self.pipeline else None
+            if guard is not None:
+                status_msg += "\n🛡️ Střežení: " + ("zapnuto" if guard.armed else "vypnuto")
             self.bot.send_message(chat_id, status_msg)
         except Exception as e:
             logging.error(f"Error handling /status: {e}")
