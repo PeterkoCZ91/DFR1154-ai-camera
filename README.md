@@ -3,7 +3,7 @@
 [![CI](https://github.com/PeterkoCZ91/DFR1154-ai-camera/actions/workflows/ci.yml/badge.svg)](https://github.com/PeterkoCZ91/DFR1154-ai-camera/actions/workflows/ci.yml)
 [![PlatformIO](https://img.shields.io/badge/PlatformIO-ESP32--S3-orange?logo=platformio)](https://platformio.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-![Version](https://img.shields.io/badge/version-3.12.54-blue)
+![Version](https://img.shields.io/badge/version-3.12.55-blue)
 
 Firmware for the [DFRobot DFR1154](https://www.dfrobot.com/product-2730.html) AI camera module (ESP32-S3, OV3660, LTR-308 light sensor, PDM microphone). One capture task fills a PSRAM ring buffer that MJPEG and RTSP streaming, AVI recording, motion detection and on-device person detection (Edge Impulse FOMO with ByteTrack) all read from. It talks to Home Assistant over MQTT, sends Telegram alerts, records time-lapse and has a web dashboard with a live log. Nothing needs a cloud by default.
 
@@ -11,6 +11,7 @@ Firmware for the [DFRobot DFR1154](https://www.dfrobot.com/product-2730.html) AI
 
 I run this on a door camera, so most recent work is about keeping it up for weeks at a time. All releases are in the [CHANGELOG](CHANGELOG.md); the latest:
 
+- **3.12.55:** motion and person detection decode frames with a DC-only luma decoder, about 2.8x faster than tjpgd (see [Motion Detection](#motion-detection-motion_detectioncpp)). Also a fix for motion detection stopping after the 49.7-day `millis()` wrap, a mutex on the shared Telegram TLS client, and provisioning endpoints closed outside AP mode.
 - **3.12.54:** the planned low-heap restart could loop. The counter lived in a per-boot static, so the restart wiped it. It now has a 10-minute grace period and at most two restarts an hour.
 - **3.12.53:** every restart path writes its cause to `/events` first. The reset reason the chip reports can't tell the firmware's own reboots apart.
 - **3.12.52:** `/status` shows the MQTT link (`mqtt_connects`, `mqtt_link_uptime_s`, ...), so a link that keeps dropping is visible without a serial cable.
@@ -26,15 +27,17 @@ Older notes (3.12.49 and earlier) are in the CHANGELOG.
 | | **Standalone** | **Enhanced (A12 mode)** |
 |---|---|---|
 | Hardware | ESP32 only | ESP32 + server / Raspberry Pi |
-| Person detection | FOMO on-device (~300–500 ms) | FOMO gates YOLOv11n via A12 (server-side) |
+| Person detection | FOMO on-device (~115 ms per frame at 1024x768) | FOMO gates YOLOv11n via A12 (server-side) |
 | UNCERTAIN detections | Direct Telegram (low-confidence caption) | MQTT → A12 YOLO verify → Telegram only if confirmed |
 | Face recognition | No | Yes — YuNet + SFace (OpenCV) on the A12 host, no cloud |
 | Auto door unlock | No | Nuki via Home Assistant, opt-in with a dry run first; skips a door a phone already opened (see [A12 companion](docs/A12_COMPANION.md)) |
+| Speaker playback | On by default (`INCLUDE_SPEAKER`): plays a WAV or beep sent over HTTP, no A12 needed ([how to](docs/SPEAKER.md)) | Guard mode: `/st` in Telegram arms it, an unknown person triggers a WAV on the speaker plus a Telegram message (see [A12 companion](docs/A12_COMPANION.md#guard-mode-st)) |
 | Telegram alerts | Yes — sent by ESP32 | Yes — sent by A12 (with face ID + AV clip) |
 | AV clips | No | Yes — MP4 with audio |
 | Home Assistant | MQTT (direct) | MQTT (direct + A12 enrichment) |
 | `INCLUDE_TELEGRAM` | **On** | On in the default build; switch it off to free about 45 KB of heap if A12 sends every alert |
 | `INCLUDE_AUDIO` | Optional | **On** (A12 uses audio:82 for clips) |
+| `INCLUDE_SPEAKER` | Optional | Plays WAVs and beeps through the on-board MAX98357 (see [docs/SPEAKER.md](docs/SPEAKER.md)) |
 | Setup time | ~15 min (flash + configure) | ~30 min (flash + Docker + enroll faces) |
 
 Standalone fits a camera that works on its own, say at a remote spot with no server. Enhanced needs a server or Pi that runs all the time; in return, uncertain detections are checked by YOLOv11n before an alert goes out.
@@ -76,7 +79,7 @@ Standalone fits a camera that works on its own, say at a remote spot with no ser
 
 **One capture task, several readers.** The OV3660 is read by a single `captureTask` into a ring buffer of three 256 KB PSRAM slots. MJPEG streaming, RTSP and dashboard snapshots read a slot in place; motion detection and AVI recording copy the frame out and release the slot straight away. Slot ownership is an atomic reference count (`-1` writer, `0` free, `>0` readers), so no reader waits on a mutex.
 
-**Detection in three steps.** Block-based motion detection on an 80x60 grayscale image decides when to run Edge Impulse FOMO (about 300-500 ms at 64x64 int8, TFLite Micro with ESP-NN). Two consecutive positive frames are required, which removes most single-frame false positives, and a small ByteTrack-style Kalman tracker follows what it finds. The result is NONE, UNCERTAIN or CONFIDENT. Confident hits go to Telegram directly. Uncertain ones (60-75 %) are sent over MQTT to A12, which checks them with YOLOv11n and only then raises an alert.
+**Detection in three steps.** Block-based motion detection on an 80x60 grayscale image decides when to run Edge Impulse FOMO (64x64 int8, TFLite Micro with ESP-NN; about 115 ms per frame at 1024x768, JPEG decode included). Two consecutive positive frames are required, which removes most single-frame false positives, and a small ByteTrack-style Kalman tracker follows what it finds. The result is NONE, UNCERTAIN or CONFIDENT. Confident hits go to Telegram directly. Uncertain ones (60-75 %) are sent over MQTT to A12, which checks them with YOLOv11n and only then raises an alert.
 
 **Built for long runs.** It has been in continuous use on a door camera for months. It includes Home Assistant MQTT discovery, a Telegram bot with fifteen commands, OTA updates, a captive-portal access point as WiFi fallback, credentials kept in NVS rather than `config.json`, a tamper watchdog, and day/dusk/night profiles driven by the lux sensor. Restarts are logged with a cause, so a camera that reboots can say why.
 
@@ -314,7 +317,7 @@ Motion detection wakes the on-device person detector, a small tracker keeps IDs 
                 |  motion confirmed (3 consecutive frames, clustered)
                 |  (the person detector also runs an idle scan every 5 s)
                 v
-              [FOMO: 64x64 int8, ~314 ms (TFLite Micro + ESP-NN)]
+              [FOMO: 64x64 int8, ~115 ms at 1024x768 (TFLite Micro + ESP-NN)]
                 |
                 |  raw detections (centroids)
                 v
@@ -368,7 +371,9 @@ Both states fire once per new track and honour `person_detection_cooldown` (defa
 
 ### Motion Detection (motion_detection.cpp)
 
-Block-based frame differencing against an EMA background model. Each JPEG is decoded at 1/8 scale, box-filtered to 80×60 grayscale and averaged into a 20×15 grid of 4×4 blocks. Analysis runs every 100 ms. I haven't re-measured the processing time since the switch to 80×60.
+Block-based frame differencing against an EMA background model. Each JPEG is decoded at 1/8 scale, box-filtered to 80×60 grayscale and averaged into a 20×15 grid of 4×4 blocks. Analysis runs every 100 ms.
+
+The 1/8-scale image comes from a DC-only luma decoder (`jpeg_dc_luma.cpp`): it reads only the DC coefficient of each 8×8 luma block and skips the AC data, so at 1024×768 a frame takes 32-35 ms instead of 94-96 ms with tjpgd. It keeps no global state and needs no decode lock. Frames it cannot handle (progressive, unusual markers, corrupt data) fall back to tjpgd; the reason is counted and logged every 30 s as `MOTION-DECODE-FALLBACK:`. A 25-hour soak saw 31 fallbacks in 775,867 frames, all corrupt frames. Build with `-DMOTION_DC_DECODE=0` to use tjpgd only.
 
 | Parameter | Value | Purpose |
 |-----------|-------|---------|
@@ -399,12 +404,12 @@ An Edge Impulse FOMO model runs on a copy of the newest JPEG from the ring buffe
 |-----------|-------|-------|
 | Model | Edge Impulse FOMO | int8 quantized CNN |
 | Input resolution | 64 × 64 grayscale | Fixed by FOMO architecture |
-| Decode scale | JPG_SCALE_8X | UXGA → 200 × 150 → bilinear → 64 × 64 |
+| Decode | DC-only luma at 1/8 scale (tjpgd `JPG_SCALE_8X` as fallback) | 1024×768 → 128 × 96 → bilinear → 64 × 64; 28-30 ms instead of 74-78 ms. `-DPERSON_DC_DECODE=0` uses tjpgd only |
 | Tensor arena | 140 KB PSRAM | |
 | Min detections | 1 centroid | Noise is rejected by the temporal filter and tracker instead |
 | Temporal filter | 2 consecutive frames | A confirmed tracker track is also required |
 | Histogram normalization | 1%-99% percentile stretch | Skipped if the range is < 20 (true night) or > 200 (already full range) |
-| Inference time | ~314 ms | Measured after the TFLite Micro + ESP-NN switch in v3.12.41 |
+| Time per detection | ~114 ms median at 1024×768 (v3.12.54) | What `infer=` and `PERF: infer_ms` log: the whole `detectFromJpeg()` call, i.e. JPEG decode, resize, normalisation, `run_classifier()` and the tracker. 25 h soak, 11,199 runs: min 110, p90 121, max 128 ms. About 170 ms at UXGA (v3.12.55, 7 runs). The older ~314 ms (v3.12.41) was measured the same way, with the tjpgd decode |
 
 Besides motion wake-ups, the detector runs an idle scan every 5 s to catch people who arrive slowly or stand still. While someone is present it re-checks every `person_recheck_interval` seconds (minimum 5 s) and clears presence after 3 misses in a row.
 
@@ -463,6 +468,7 @@ If the sensor sits behind opaque plastic and always reads near zero, enable the 
 | **AVI recording** | MJPEG video + PCM audio interleaved (RIFF/AVI 1.0), stops automatically at 45 MB or 120 s |
 | **Time-lapse mode** | Periodic JPEG snapshots saved to SD in per-day folders (`/sdcard/YYYYMMDD/tl_HHMMSS.jpg`), interval 5–3600 s |
 | **Audio streaming** | PDM mic on port 82 (`/audio.wav`), 16 kHz mono PCM, continuous stream |
+| **Speaker playback** | One-way: the on-board MAX98357 (I2S, GPIO 45/46/42) plays a WAV (PCM mono 16 bit 16 kHz, limited in length by `SPEAKER_MAX_SAMPLES`) sent in the request body of `/speaker-play`, or a beep. One clip at a time, volume 0–100. The clip is not stored on the camera. Guide with `curl`, Python, Home Assistant and text-to-speech examples: [docs/SPEAKER.md](docs/SPEAKER.md) |
 | **Multiple frame sizes** | UXGA, SXGA, XGA, SVGA, VGA, CIF, QVGA, set via `/settings`. The sensor starts at UXGA and smaller sizes are downscaled. A change reboots the camera |
 
 ### :eye: Detection & AI
@@ -641,7 +647,7 @@ Endpoints that change state ask for HTTP Basic Auth: `POST /settings`, `GET`/`PO
 | `/` | GET | Dashboard HTML (gzipped) |
 | `/frame` | GET | Latest JPEG from the ring buffer |
 | `/status` | GET | System JSON: IP, uptime, RSSI, heap, lux, profile, version, FPS, feature toggles, fitted `sensor`/`sensor_pid`, `lens_fov_deg` |
-| `/health` | GET | Health JSON: WiFi state, sensors, tasks, camera state, stream health, fitted `sensor`, `lens_fov_deg` |
+| `/health` | GET | Health JSON: WiFi state, sensors, tasks, camera state, stream health, fitted `sensor`, `lens_fov_deg`, `reset_reason`, `max_alloc_heap`, `min_free_heap`, `chip_temp_c` (same keys as the CamS3 firmware) |
 | `/telemetry` | GET | Counters: frames captured, motion events, inferences, errors, restarts |
 | `/events` | GET | Recent event log as a JSON array, newest first (up to 100 entries: boot, motion, person, recording, Telegram, tamper, ...) |
 | `/psram-stats` | GET | PSRAM usage |
@@ -673,6 +679,9 @@ Endpoints that change state ask for HTTP Basic Auth: `POST /settings`, `GET`/`PO
 | `/ir-status` | GET | IR LED state, auto mode, current lux |
 | `/ir-control` | POST | `{state: "on"/"off"/"auto"}`; also accepts `auto_mode`, `threshold`, `time_based`, `night_start_hour` |
 | `/audio-status` | GET | Audio level (dBFS) and trigger state |
+| `/speaker-play` | POST | `?volume=0-100` (default 80); body is a WAV, PCM mono 16 bit 16 kHz. `202` accepted, `400` bad WAV, `409` already playing, `413` too large, `503` no memory or speaker off. Needs Basic auth; there is no CSRF token |
+| `/speaker-beep` | POST | `?freq=100-6000&ms=...&volume=0-100`, a sine beep with a 10 ms fade |
+| `/speaker-status` | GET | `ready`, `playing`, `played`, `rejected`, `last_error` (esp_err_t of the last I2S call, 0 = none), `stack_min_free` (lowest free stack of the speaker task, bytes) |
 | `/save_frame` | POST | Store the JPEG sent in the request body (max 500 KB) on the SD card as `/YYYYMMDD_HHMMSS.jpg` |
 | `/record` | POST | `{action: "start"/"stop"}` starts or stops AVI recording |
 | `/sd-list` | GET | Plain-text listing of the SD card root (up to 200 entries) with used/total MB |
@@ -785,9 +794,12 @@ firmware/
  +-- motion_detection.h             Motion constants, MOTION_GRID_W/H, ROI mask
  +-- person_detection.cpp           Edge Impulse FOMO inference, histogram normalisation, temporal filter
  +-- person_detection.h             FOMO config, PD_TEMPORAL_FRAMES
+ +-- jpeg_dc_luma.cpp / .h          DC-only luma JPEG decoder for motion and person detection
  +-- tracker.cpp / tracker.h        Simplified ByteTrack-style tracker, persistent track IDs
  +-- ir_handler.cpp                 LTR-308 lux, IR LED auto/manual, day/night profiles
  +-- audio_handler.cpp              I2S PDM microphone, /audio.wav streaming
+ +-- speaker_handler.cpp / .h       I2S TX to the MAX98357, single-flight playback task, /speaker-* backend
+ +-- speaker_wav.h                  WAV parser (PCM mono 16 bit 16 kHz, overflow-safe chunk walk)
  +-- avi_writer.cpp                 AVI 1.0 muxer, MJPEG video + interleaved PCM16
  +-- mqtt_handler.cpp               MQTT client, Home Assistant discovery
  +-- ws_log.cpp                     Live log ring buffer, /log and /log-viewer
@@ -872,7 +884,7 @@ The ring buffer has 3 slots of 256 KB in PSRAM. `captureTask` copies each JPEG i
     |-- starts/stops SD auto-recording if sd_auto_record is on
     v  task notify on motion (in active hours, person detection enabled)
  personDetectionTask (core 0, prio 3)
-    |-- copies frame out, FOMO inference (~300-500 ms)
+    |-- copies frame out, FOMO inference (~115 ms at 1024x768, decode included)
     |-- tracker update, dedup by track ID + cooldown
     |-- confident: MQTT person + Telegram photo queue
     '-- uncertain: MQTT person_uncertain for A12 (Telegram if MQTT is down)
@@ -924,7 +936,7 @@ The firmware therefore always initialises at UXGA (1600 × 1200) when PSRAM is p
 
 With `ESP_NN=1`, an Edge Impulse FOMO model exported with the **EON Compiler** (`EI_CLASSIFIER_COMPILED=1`) caused heap corruption or a watchdog reset on the DFR1154. A static DRAM arena, a PSRAM arena and a larger arena all failed the same way, which points at the EON runtime rather than the memory budget.
 
-The fix is to export the model as **TFLite Micro** (untick EON Compiler under Deployment in Edge Impulse Studio). The standard TFLite Micro interpreter works with `ESP_NN=1` on the ESP32-S3, and inference dropped from about 3500 ms to 300–500 ms.
+The fix is to export the model as **TFLite Micro** (untick EON Compiler under Deployment in Edge Impulse Studio). The standard TFLite Micro interpreter works with `ESP_NN=1` on the ESP32-S3, and the time per detection (JPEG decode included) dropped from about 3500 ms to about 314 ms.
 
 ```ini
 ; platformio.ini — only valid with TFLite Micro export (EI_CLASSIFIER_COMPILED=0)
@@ -1014,6 +1026,7 @@ Feature switches live in two places. `INCLUDE_TELEGRAM` is set in `firmware/plat
 ```cpp
 #define INCLUDE_MQTT          // MQTT + Home Assistant discovery
 #define INCLUDE_AUDIO         // I2S/PDM microphone + audio streaming
+#define INCLUDE_SPEAKER       // I2S speaker (MAX98357): /speaker-play, /speaker-beep, /speaker-status
 #define INCLUDE_PERSON_DETECT // On-device person detection (Edge Impulse model)
 #define INCLUDE_SD_RECORDING  // SD card AVI recording + auto-delete
 #define INCLUDE_TIMELAPSE     // Periodic JPEG snapshots to SD
@@ -1057,6 +1070,7 @@ PLATFORMIO_BUILD_FLAGS="-DLAB_MODE=1" ~/.platformio/penv/bin/pio run --target up
 - **Credentials in NVS are not encrypted.**
 - **No OTA rollback.** There is no automatic fallback to the previous image if a new one fails to boot. Keep a USB cable within reach when flashing over the air.
 - **Small-object false positives.** The model runs on a 64×64 input, so small or distant objects are noisy. The temporal filter (2 consecutive frames) and the tracker (2 hits before a track is confirmed) catch most of them, not all. `firmware/MIGRATION_ESP_DL.md` describes a possible move to ESP-DL.
+- **The speaker endpoints have no CSRF protection.** `/speaker-play` and `/speaker-beep` need Basic auth like the other POST endpoints, but a web page that a logged-in browser opens could trigger them. Keep the camera off untrusted networks and change the default `admin` password. No amplifier-enable pin has been found on this board.
 - **AVI recording stops at 45 MB or 120 s.** There is no segmented recording.
 - **MQTT backs off under memory pressure.** Reconnects are deferred while free heap is below 60 KB.
 - **Low heap restarts the board.** Free heap below 30 KB for 15 s forces a restart. Below 50 KB for 60 s triggers a planned restart, limited to two per hour and not within 10 minutes of boot. The reason appears in `/health` as `last_restart_reason_name` and in the event log.
@@ -1406,7 +1420,7 @@ is not supported.
 
 | Metric | Value |
 |--------|-------|
-| FOMO inference time | ~314 ms on the production board (v3.12.41), ~253 ms on the bench board |
+| FOMO time per detection | ~114 ms median at 1024×768 on the bench board (v3.12.54, DC decoder), about 170 ms at UXGA. Includes the JPEG decode; v3.12.41 logged ~314 ms the same way |
 | A12 detection stream | Capped at about 10 FPS in the firmware |
 | Telegram `getUpdates` poll interval | 30 s |
 | Motion detection latency | Not measured for the current 80×60 working image |

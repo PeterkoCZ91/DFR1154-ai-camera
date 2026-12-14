@@ -6,14 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
-## [Unreleased] - 2026-10-28
+## [Unreleased] - 2026-12-03
 
-### Changed (firmware — DC-only JPEG decoder for motion detection)
-- **Motion detection decodes the 1/8-scale luma image with a DC-only decoder (`firmware/jpeg_dc_luma.cpp`, ported unchanged from the CamS3 firmware) instead of `jpg2rgb565`.** It reads only the DC coefficient of each 8x8 luma block and skips AC values by bit length with lookup tables, so it keeps no global state and needs no decode lock. Measured on a DFR1154 at 1024x768 with the camera streaming: 32-35 ms against 94-96 ms for tjpgd (about 2.8x faster); 0 fallbacks over the first 1750 frames. Frames the decoder cannot handle (progressive, unusual markers, corrupt data) fall back to tjpgd. Build with `-DMOTION_DC_DECODE=0` to switch it off. Mean brightness reads about 3 levels higher than before (the decoder uses the JPEG's own Y; the RGB565 path loses low bits), so a motion threshold tuned on the old values can shift slightly.
-- **Why frames fall back is recorded.** The decoder is the CamS3 version with rejection diagnostics; every fallback to tjpgd bumps a per-reason counter (size mismatch, unsupported, corrupt, too big) and keeps the last frame's size, rejecting source line, last marker and sampling. With any fallback the 30 s log adds a `MOTION-DECODE-FALLBACK:` line (the CamS3 firmware saw 37 in the field, mostly by day). Output is unchanged.
-- **Bench measurement:** `-DMOTION_DC_SHADOW_EVERY=64` also decodes every 64th frame with tjpgd and logs both timings and the brightness difference (`[Motion] decode sample ...`); off by default because tjpgd is not reentrant and the person-detection task may use it at the same time. A `MOTION-DECODE:` summary line is logged every 30 s.
-- **Person detection uses the same decoder** (own workspace, tjpgd fallback, `-DPERSON_DC_DECODE=0` switches it off). 1024x768, 22 samples: 28-30 ms against 74-78 ms; the FOMO input is the JPEG's own luma, detections unchanged in a live test (confidence 91-93 %). `-DPERSON_DC_TIMING_SAMPLE=1` and `-DPERSON_FORCE_ENABLED=1` are bench-only.
-- `-DMOTION_FORCE_ENABLED=1` (bench builds only, default 0) runs the motion decode even when `motion_detection_enabled` is off, to measure timings on a unit that has it disabled.
+### Added (A12 — guard mode, `/st`)
+- **`/st` in the allowed Telegram chat turns guarding on or off** (aliases `/stezit`, `/strezit`). While on, a person who is not a recognised resident plays a WAV on the network speaker (`GUARD_*` keys in `config.env`, cooldown `GUARD_COOLDOWN_SECONDS`, default 300) and sends a Telegram message with a photo (at most one per minute). The state is kept in `guard_state.json` in the data directory, so it survives a restart; `/stav` shows it and A12 says so after a restart when it is still on. Guard turns itself off when the door is opened (any confirmed opening, including by phone or keypad), or when the phone entity in `face_unlock.presence_entity` changes from away to home. A remote `/od` for a courier therefore ends guarding until the next `/st`.
+- **While guarding, face unlock is blocked and a recognised resident does not disarm.** A resident in front of the camera neither opens the door nor triggers the warning; A12 sends one Telegram notice (at most once a minute) so leaving the house keeps the guard armed. Guarding ends only through `/st`, the phone arriving or a confirmed lock opening.
+- **Lock actions from the Nuki Hub log are recorded.** Each new successful lock (who, action, trigger) is written once to the log and to the events table as `lock_seen`, which shows whether a phone geofence lock really fired. A12 never changes Nuki settings.
+- Firmware: `/health` also reports `reset_reason`, `max_alloc_heap`, `min_free_heap` and `chip_temp_c` (the keys the CamS3 firmware uses), logs when its JSON document overflows, and `/speaker-status` reports `stack_min_free`. The WAV parser no longer overflows on a chunk size near 4 GB.
+- New guide [`docs/SPEAKER.md`](docs/SPEAKER.md): playing WAVs, beeps and generated speech through the camera's speaker over HTTP, independent of A12 and Telegram.
+- The speaker is the DFR1154 board: `POST /speaker-play?volume=0-100` (WAV, PCM mono 16 bit 16 kHz), `POST /speaker-beep`, `GET /speaker-status`, all behind Basic auth. Firmware 3.12.57. Pins: BCLK 45, LRC 46, DIN 42.
+
+### Changed (A12 — face checks at higher camera resolution)
+- **YuNet finds the face on a downscaled copy, SFace embeds it from the full frame.** A higher-resolution stream (QXGA 2048x1536) should give the embedding more detail without making every detection slower. Detection runs on a copy whose longer side is at most `FACE_DETECT_MAX_SIDE` (`face_recognition.detect_max_side`, default 640); the landmarks are scaled back and the alignment is cut from the original. In the container a QXGA crop went from 332 ms to 26 ms.
+- **A person still in the doorway keeps getting face checks after an empty burst.** After eight `no_face` checks the burst stopped and nothing ran for 30 s. A12 now probes every `FACE_NO_FACE_PROBE_SECONDS` (default 2, `0` disables) until the occurrence is handled.
+- **The "door opened" Telegram photo is sent from its own thread.** On 2026-11-19 the upload took 18 s behind clip encoding and held the unlock worker long after the lock had answered.
+
+### Fixed (A12 — memory, blocking calls and races)
+- **The clip buffer keeps JPEG bytes instead of raw frames.** It held about 110 raw 640x480 frames, and queued notifications kept references to them past eviction, so a full queue could pin hundreds of MB. Frames are now decoded while the clip is written (124 MB to 11 MB RSS in a test).
+- **The Groq face lookup no longer runs in the frame callback.** It made up to three sequential 10 s HTTPS calls there, enough to trip the stream watchdog. The lookup and the notification that waits for it run on one bounded worker, in order; a full queue sends the notification without a name.
+- **The external YOLO window is extended atomically.** MQTT, HA and camera callbacks each did read-max-write on shared state, so a shorter window could overwrite a longer one.
+- The motion frame counter is reset when motion stops, exceptions from the audio callback are logged, and `stats` uses logging instead of `print`.
+
+### Added (A12 — housekeeping and tools)
+- **The `events` table is pruned.** Media rows and the decision audit already were; `events` grew without limit. An hourly background sweep deletes in batches (lock per batch, WAL checkpoint afterwards): `EVENTS_RETENTION_DAYS` (default 90) for detections, unlocks, faces and media, `EVENTS_NOISE_RETENTION_DAYS` (default 14) for `health`, `sensor`, `ha_sensor` and `audio` rows.
+- **Disk-usage alert for the A12 host** (`tools/disk_alert.sh` with a systemd service and 30-minute timer). Telegram message through the A12 bot at 80 % (warning) and 90 % (critical), an escalation at once, a repeat of the same level at most once a day, and a recovery message below 77 %.
+- `tools/face_score_report.py` compares resident face scores before and after a moment (for example a resolution change) from the `Face check:` log lines.
+- `tools/triage_screenshots.py` scans `screenshots/misses` and `screenshots/candidates` for hard-angle resident faces and copies a diverse selection aside with a contact sheet; read-only on the sources and the gallery.
+- `config.env.example` lists the remaining environment keys.
 
 ### Added (A12 — sharpest frame for the face check, shadow only)
 - **`FACE_UNLOCK_SHARPEST_FRAME_MODE` (`off` | `shadow` | `on`, default `off`).** In the PIR window about ten frames a second are decoded, but a face check runs every 0.5 s and always on the newest frame. With `shadow`, every frame in the window gets a cheap sharpness score (Laplacian variance of the face region at 96 px, penalised for dark and clipped pixels, ~0.5 ms), the sharpest frame since the last check is kept, and after each real check it is re-checked in a background thread with its own face models. One `Face shadow:` line compares the two. Unlock decisions, the check budget, notifications and the lock are unchanged; a busy shadow drops the job and never delays the real check. `on` is not implemented yet and runs as `shadow` with a warning. The shadow's models take about 100 MiB while loaded and are dropped after 5 idle minutes. `tools/face_shadow_report.py` summarises the lines. How the frame is scored and why: `a12_system/sharp_frame.py`.
@@ -57,6 +76,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Added (A12 — ArcFace in the shadow)
 - **A second face recogniser that only writes into the log.** ArcFace MobileFaceNet told the two residents apart much better than SFace in an offline test (highest cross score 0.34 against 0.54) at about the same cost (12 ms per face on cv2.dnn, no new dependency). With `FACE_SHADOW_ARCFACE_MODEL` and `FACE_SHADOW_ARCFACE_GALLERY` set, it scores the same YuNet face as the real check and appends `arc=name:score` to every `Face check:` line; it never opens, alerts or changes a verdict. `tools/build_arcface_gallery.py` builds the gallery from the enrolment photos. The model is non-commercial and not shipped.
 
+### Docs
+- README rewritten and checked against the code: the API table and file tree match the registered endpoints and files, the MQTT topics are split into firmware and A12 tables, defaults and ranges come from the source, and the security section says plainly that NVS credentials are not encrypted, default HTTP credentials are `admin`/`admin`, there is no OTA rollback, and the default build is a lite build (no RTSP, SD recording or time-lapse). `FIRST_FLASH.md` no longer promises an OTA rollback.
+- README person-detection timing corrected: `infer=` / `PERF: infer_ms` is the whole `detectFromJpeg()` call (JPEG decode, resize, normalisation, `run_classifier()`, tracker), not the classifier alone. A 25 h soak on v3.12.54 at 1024x768 gave a median of 114 ms (min 110, p90 121, max 128, 11,199 runs), about 170 ms at UXGA; the old ~314 ms (v3.12.41) and "300-500 ms" figures are replaced. 314 ms was measured the same way, with the tjpgd decode.
+
+### Repository
+- `.gitignore` now also covers env-file variants (the `*.example` files stay tracked), keys and tokens, PlatformIO metadata, SQLite sidecars, A12 runtime state files, captured frames/clips, and exports. `firmware/lib/ESP32-RTSPServer/.piopm` is no longer tracked.
+
+---
+
+## [3.12.55] - 2026-12-03
+
+Firmware changes since 3.12.54. The A12 companion is not versioned with the firmware; its changes stay under [Unreleased] above.
+
+### Changed (firmware — DC-only JPEG decoder for motion and person detection)
+- **Motion detection decodes the 1/8-scale luma image with a DC-only decoder (`firmware/jpeg_dc_luma.cpp`, ported unchanged from the CamS3 firmware) instead of `jpg2rgb565`.** It reads only the DC coefficient of each 8x8 luma block and skips AC values by bit length with lookup tables, so it keeps no global state and needs no decode lock. Measured on a DFR1154 at 1024x768 with the camera streaming: 32-35 ms against 94-96 ms for tjpgd (about 2.8x faster); 0 fallbacks over the first 1750 frames. A 25-hour bench soak (2026-12-02/03, motion and person detection on, someone at the desk in view) decoded 775,867 frames with 31 fallbacks to tjpgd (0.004 %), all of them corrupt frames spread over the day; no reset, no crash, free heap flat at about 87 KB. Frames the decoder cannot handle (progressive, unusual markers, corrupt data) fall back to tjpgd. Build with `-DMOTION_DC_DECODE=0` to switch it off. Mean brightness reads about 3 levels higher than before (the decoder uses the JPEG's own Y; the RGB565 path loses low bits), so a motion threshold tuned on the old values can shift slightly.
+- **Why frames fall back is recorded.** The decoder is the CamS3 version with rejection diagnostics; every fallback to tjpgd bumps a per-reason counter (size mismatch, unsupported, corrupt, too big) and keeps the last frame's size, rejecting source line, last marker and sampling. With any fallback the 30 s log adds a `MOTION-DECODE-FALLBACK:` line (the CamS3 firmware saw 37 in the field, mostly by day). Output is unchanged.
+- **Bench measurement:** `-DMOTION_DC_SHADOW_EVERY=64` also decodes every 64th frame with tjpgd and logs both timings and the brightness difference (`[Motion] decode sample ...`); off by default because tjpgd is not reentrant and the person-detection task may use it at the same time. A `MOTION-DECODE:` summary line is logged every 30 s.
+- **Person detection uses the same decoder** (own workspace, tjpgd fallback, `-DPERSON_DC_DECODE=0` switches it off). 1024x768, 22 samples: 28-30 ms against 74-78 ms; the FOMO input is the JPEG's own luma, detections unchanged in a live test (confidence 91-93 %). `-DPERSON_DC_TIMING_SAMPLE=1` and `-DPERSON_FORCE_ENABLED=1` are bench-only.
+- `-DMOTION_FORCE_ENABLED=1` (bench builds only, default 0) runs the motion decode even when `motion_detection_enabled` is off, to measure timings on a unit that has it disabled.
+- **Whether tjpgd rescues a rejected frame is counted.** The `MOTION-DECODE-FALLBACK:` line ends with `| tjpgd_ok=N tjpgd_fail=N` (a failed fallback drops the frame), and the `MOTION-DECODE:` line ends with `pd_fb=N pd_fb_ok=N pd_fb_fail=N` for the person detector's own fallbacks, which were not counted at all before. Existing fields are unchanged; decoding is unchanged.
+
 ### Fixed (firmware)
 - **`millis()` wrap after 49.7 days stopped motion detection for good.** The motion, recording and stream readers compared frame timestamps with `<=`/`>`, so after the wrap every new frame looked older than the last one processed; motion events, auto-recording and the motion-triggered AI check then never ran again. They now test for a different timestamp.
 - **Telegram sends from two tasks could corrupt the shared TLS client.** The boot message, the MQTT snapshot and the Telegram task all used one client; it is now behind a mutex. The MQTT snapshot and `/photo` queue a copy of the frame instead of holding a ring-buffer slot through the upload.
@@ -67,12 +107,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - **A stored zone with a huge rectangle froze the motion task**; the rectangle is clipped to the grid before the loop.
 - **`config.json` is written to a temporary file and renamed**, so a power cut during saving cannot leave a truncated file that boots as defaults (person detection off).
 - RTSP TCP sends (also compiled out of the default lite build) wait at most 200 ms for a stalled client instead of blocking the capture task indefinitely.
+- **A frame size saved in settings but not yet applied was invisible.** `POST /settings` stores `frame_size` and asks for a reboot, but the sensor keeps the old size until then, and `/status` showed only the live size (a bench camera ran a day at XGA with UXGA configured). `/status`, `GET /settings` and `/health` now also report `frame_size_configured` and `frame_size_pending` (`/health` gains `frame_size` too); a pending change is not an `issues` entry. The settings page shows "takes effect after reboot" with the saved size under the frame-size selector.
 
-### Docs
-- README rewritten and checked against the code: the API table and file tree match the registered endpoints and files, the MQTT topics are split into firmware and A12 tables, defaults and ranges come from the source, and the security section says plainly that NVS credentials are not encrypted, default HTTP credentials are `admin`/`admin`, there is no OTA rollback, and the default build is a lite build (no RTSP, SD recording or time-lapse). `FIRST_FLASH.md` no longer promises an OTA rollback.
-
-### Repository
-- `.gitignore` now also covers env-file variants (the `*.example` files stay tracked), keys and tokens, PlatformIO metadata, SQLite sidecars, A12 runtime state files, captured frames/clips, and exports. `firmware/lib/ESP32-RTSPServer/.piopm` is no longer tracked.
+### Also in this release
+- The firmware entries under [Unreleased] - 2026-10-01: `sensor` and `lens_fov_deg` in `/status`, `/settings` and `/health`; sensor-specific register tuning (AEC zone weights only on OV3660/OV5640); `/setup`, `/wifi-scan`, `/wifi-save` and the captive redirect refused outside AP mode; `consecutive_detections` reset after a failed `run_classifier`; `loadROIMask` fills a short stored mask.
 
 ---
 

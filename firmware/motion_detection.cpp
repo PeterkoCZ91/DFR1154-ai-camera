@@ -20,7 +20,7 @@
 
 MotionDetector motionDetector;
 
-static volatile MotionDecodeStats g_decStats = {false, 0, 0, 0, 0, 0};
+static volatile MotionDecodeStats g_decStats = {false, 0, 0, 0, 0, 0, 0, 0};
 // Why the DC decoder handed frames to tjpgd; written by the motion task only.
 static JpegDcFallbackStats g_dcFb;
 MotionDecodeStats getMotionDecodeStats() {
@@ -28,6 +28,7 @@ MotionDecodeStats getMotionDecodeStats() {
     s.dc_active = g_decStats.dc_active; s.dc_ms = g_decStats.dc_ms;
     s.tjpgd_ms = g_decStats.tjpgd_ms; s.fallbacks = g_decStats.fallbacks;
     s.dc_frames = g_decStats.dc_frames; s.shadow_luma_diff = g_decStats.shadow_luma_diff;
+    s.fallback_ok = g_decStats.fallback_ok; s.fallback_fail = g_decStats.fallback_fail;
     // Torn reads across these fields are possible and acceptable for a diagnostic.
     for (int i = 0; i < 4; i++) s.reason_counts[i] = g_dcFb.counts[i];
     s.last_len = g_dcFb.lastLen; s.last_line = g_dcFb.lastLine;
@@ -227,6 +228,7 @@ bool MotionDetector::decodeAndSubsample(const uint8_t* jpeg, size_t jpeg_len,
     int decW, decH;
     decodedDims(frame_w, frame_h, decW, decH);
     decode_count++;
+    bool dcFellBack = false;   // tjpgd below is decoding a frame the DC decoder rejected
 
 #if MOTION_DC_DECODE
     if (dc_work) {
@@ -260,6 +262,7 @@ bool MotionDetector::decodeAndSubsample(const uint8_t* jpeg, size_t jpeg_len,
             return true;
         }
         g_decStats.fallbacks = g_decStats.fallbacks + 1;
+        dcFellBack = true;
         jpegDcStatsRecord(&g_dcFb, r, dc_work, dw, dh, decW, decH, jpeg_len, millis());
         static uint32_t lastLog = 0;
         if (lastLog == 0 || millis() - lastLog > 60000) {
@@ -272,7 +275,12 @@ bool MotionDetector::decodeAndSubsample(const uint8_t* jpeg, size_t jpeg_len,
 
     // Decode JPEG at 1/8 scale via tjpgd
     uint32_t tt = millis();
-    if (!jpg2rgb565(jpeg, jpeg_len, rgb565_buf, JPG_SCALE_8X)) return false;
+    bool tjOk = jpg2rgb565(jpeg, jpeg_len, rgb565_buf, JPG_SCALE_8X);
+    if (dcFellBack) {
+        if (tjOk) g_decStats.fallback_ok = g_decStats.fallback_ok + 1;
+        else      g_decStats.fallback_fail = g_decStats.fallback_fail + 1;
+    }
+    if (!tjOk) return false;
     g_decStats.tjpgd_ms = millis() - tt;
 
     // Box-filter subsample decoded RGB565 → 80×60 grayscale

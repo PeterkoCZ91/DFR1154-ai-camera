@@ -67,6 +67,15 @@ private:
     int consecutive_detections;  // Temporal filter: count of consecutive detected frames
 };
 
+// Frames the DC luma decoder rejected in prepareInput() and handed to tjpgd, and
+// how tjpgd did on them; since boot, written by the person-detection task only.
+struct PersonDecodeFallbackStats {
+    uint32_t fallbacks;
+    uint32_t ok;
+    uint32_t fail;
+};
+PersonDecodeFallbackStats getPersonDecodeFallbackStats();
+
 // Global instance
 extern PersonDetector personDetector;
 

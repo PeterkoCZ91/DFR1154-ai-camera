@@ -15,6 +15,12 @@
 // Own workspace: the decoder keeps no globals, so it needs no lock and cannot collide
 // with tjpgd running in the motion task. Owned by the person-detection task alone.
 static JpegDcWork* s_dcWork = nullptr;
+static volatile uint32_t s_dcFallbacks = 0, s_dcFallbackOk = 0, s_dcFallbackFail = 0;
+PersonDecodeFallbackStats getPersonDecodeFallbackStats() {
+    PersonDecodeFallbackStats st;
+    st.fallbacks = s_dcFallbacks; st.ok = s_dcFallbackOk; st.fail = s_dcFallbackFail;
+    return st;
+}
 
 extern Config config;
 
@@ -118,10 +124,12 @@ bool PersonDetector::prepareInput(const uint8_t* jpeg_data, size_t jpeg_len,
     }
 
     bool haveGray = false;
+    bool dcTried = false;   // a tjpgd decode below is then a fallback
 #if PERSON_DC_DECODE
     if (!s_dcWork && psramFound())
         s_dcWork = (JpegDcWork*)heap_caps_malloc(sizeof(JpegDcWork), MALLOC_CAP_SPIRAM);
     if (s_dcWork) {
+        dcTried = true;
         int dw = 0, dh = 0;
         uint32_t t0 = millis();
         JpegDcResult r = jpegDcLumaDecode(jpeg_data, jpeg_len, grayscale_buffer,
@@ -156,6 +164,11 @@ bool PersonDetector::prepareInput(const uint8_t* jpeg_data, size_t jpeg_len,
 #endif
     if (!haveGray) {
         bool converted = jpg2rgb565(jpeg_data, jpeg_len, grayscale_buffer, JPG_SCALE_8X);
+        if (dcTried) {
+            s_dcFallbacks = s_dcFallbacks + 1;
+            if (converted) s_dcFallbackOk = s_dcFallbackOk + 1;
+            else           s_dcFallbackFail = s_dcFallbackFail + 1;
+        }
         if (!converted) {
             Serial.println("PersonDetector: JPEG decode failed");
             return false;

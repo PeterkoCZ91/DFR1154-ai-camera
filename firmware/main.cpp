@@ -19,6 +19,9 @@
 #ifdef INCLUDE_AUDIO
 #include "audio_handler.h"
 #endif
+#ifdef INCLUDE_SPEAKER
+#include "speaker_handler.h"
+#endif
 #ifdef INCLUDE_MQTT
 #include "mqtt_handler.h"
 #endif
@@ -161,6 +164,7 @@ extern uint32_t getPerfPdPositives();
 extern uint32_t getPerfPdNegatives();
 extern uint32_t getPerfLastInferenceMs();
 #include "motion_detection.h"
+#include "person_detection.h"  // getPersonDecodeFallbackStats() for the MOTION-DECODE line
 
 static void freeTelegramMessagePayload(TelegramMessage& msg) {
   if (msg.has_photo && msg.photo_data != NULL) {
@@ -2245,6 +2249,9 @@ void setup() {
 #ifdef INCLUDE_AUDIO
   initAudio();
 #endif
+#ifdef INCLUDE_SPEAKER
+  speakerInit();
+#endif
 
 #ifdef INCLUDE_MQTT
   // Initialize MQTT (Home Assistant integration)
@@ -2556,12 +2563,17 @@ void loop() {
                   getPerfPdPositives(), getPerfPdNegatives(),
                   getTelegramSentCount(), getPerfAiFallbacks());
     MotionDecodeStats ds = getMotionDecodeStats();
-    Serial.printf("MOTION-DECODE: dc=%d dc_ms=%u tjpgd_ms=%u dc_frames=%u fallbacks=%u luma_diff=%+d\n",
-                  (int)ds.dc_active, ds.dc_ms, ds.tjpgd_ms, ds.dc_frames, ds.fallbacks, (int)ds.shadow_luma_diff);
+    // pd_fb*: the person detector's own DC->tjpgd fallbacks (same decoder, separate path).
+    PersonDecodeFallbackStats pfs = getPersonDecodeFallbackStats();
+    Serial.printf("MOTION-DECODE: dc=%d dc_ms=%u tjpgd_ms=%u dc_frames=%u fallbacks=%u luma_diff=%+d pd_fb=%u pd_fb_ok=%u pd_fb_fail=%u\n",
+                  (int)ds.dc_active, ds.dc_ms, ds.tjpgd_ms, ds.dc_frames, ds.fallbacks, (int)ds.shadow_luma_diff,
+                  pfs.fallbacks, pfs.ok, pfs.fail);
     if (ds.fallbacks) {
-      Serial.printf("MOTION-DECODE-FALLBACK: size=%u unsupported=%u corrupt=%u too_big=%u | last: len=%u line=%u marker=0x%02X ncomp=%u sampling0=0x%02X\n",
+      // tjpgd_ok/tjpgd_fail: whether tjpgd then decoded the frames the DC decoder rejected.
+      Serial.printf("MOTION-DECODE-FALLBACK: size=%u unsupported=%u corrupt=%u too_big=%u | last: len=%u line=%u marker=0x%02X ncomp=%u sampling0=0x%02X | tjpgd_ok=%u tjpgd_fail=%u\n",
                     ds.reason_counts[0], ds.reason_counts[1], ds.reason_counts[2], ds.reason_counts[3],
-                    ds.last_len, ds.last_line, ds.last_marker, ds.last_ncomp, ds.last_sampling0);
+                    ds.last_len, ds.last_line, ds.last_marker, ds.last_ncomp, ds.last_sampling0,
+                    ds.fallback_ok, ds.fallback_fail);
     }
     lastHeapCheck = millis();
   }

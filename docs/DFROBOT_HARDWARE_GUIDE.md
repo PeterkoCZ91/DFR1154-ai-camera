@@ -23,11 +23,13 @@ Hardware capabilities and pin mapping for the DFRobot ESP32-S3 AI Camera (DFR115
 |----------|-------|
 | Chip | MAX98357 (I2S Class-D amplifier) |
 | Interface | I2S TX |
-| BCLK pin | GPIO **46** |
-| LRC (WS) pin | GPIO **45** |
+| BCLK pin | GPIO **45** |
+| LRC (WS) pin | GPIO **46** |
 | DIN (Data In) pin | GPIO **42** |
 
-Use cases: alarm tones, TTS (Text-to-Speech), two-way intercom audio.
+Verified on the bench board: with BCLK and LRC the other way round the amplifier stays silent while the firmware reports success (`/speaker-play` answers 202, `last_error` 0), so a silent speaker with a clean status points at the pins. The pin map comes from the DFRobot wiki example; the board's own pin diagram could not be read. No amplifier-enable pin has been found.
+
+Use cases: the firmware plays WAV clips and beeps through `/speaker-play` and `/speaker-beep` (build flag `INCLUDE_SPEAKER`), see [SPEAKER.md](SPEAKER.md) for usage; A12 uses them for its optional guard-mode announcement. Two-way intercom audio is not implemented.
 
 ---
 
@@ -156,7 +158,7 @@ WiFi, Telegram and HTTP credentials live in **NVS**, not in `/config.json`, so t
 
 1. **Microphone:** Use GPIO 38/39 with Arduino Core 3.0.0 (pinned in `platformio.ini`). Core 3.3.0+ has a DMA overflow regression with FOMO inference — stay on 3.0.0.
 2. **LTR-308 reads:** Always read from `captureTask` after `fb_return()`. Direct reads from other tasks cause I2C bus contention with SCCB and return stale/garbage values.
-3. **Speaker (intercom):** MAX98357 on GPIO 42/45/46 is ready to use — two-way audio is on the roadmap.
+3. **Speaker:** MAX98357 on GPIO 45 (BCLK), 46 (LRC), 42 (DIN), driven by `speaker_handler.cpp` with the new I2S driver (`i2s_std`); the channel is opened for each clip and closed afterwards. One-way playback only. Generate announcement WAVs with `ffmpeg -i in.mp3 -ar 16000 -ac 1 -c:a pcm_s16le out.wav`.
 4. **IR LED auto-control:** LTR-308 100 ms sample rate (configured in `ir_handler.cpp`) gives 5× faster reaction to sudden light changes (headlights, room lights on/off) compared to the original 500 ms setting.
 
 ## Reading the camera's reboot log: which reason is the cause

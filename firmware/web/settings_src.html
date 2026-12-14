@@ -187,6 +187,7 @@
                             <option value="12">SXGA (1280×1024)</option>
                             <option value="13" selected>UXGA (1600×1200)</option>
                         </select>
+                        <small id="framesize_pending" data-t="hint_framesize_pending" style="display:none;color:#ffb020">Saved size takes effect after reboot</small>
                     </div>
                     <div class="toggle-row">
                         <span data-t="lbl_vflip">Flip vertical</span>
@@ -396,6 +397,7 @@
                 sec_basic:        'Basic',
                 lbl_quality:      'JPEG quality (0-63, lower = better)',
                 lbl_framesize:    'Frame size',
+                hint_framesize_pending: 'Saved size takes effect after reboot',
                 lbl_vflip:        'Flip vertical',
                 lbl_hmirror:      'Mirror horizontal',
                 sec_image:        'Image',
@@ -455,6 +457,7 @@
                 sec_basic:        'Základní',
                 lbl_quality:      'JPEG kvalita (0-63, nižší = lepší)',
                 lbl_framesize:    'Rozlišení',
+                hint_framesize_pending: 'Uložené rozlišení se projeví po restartu',
                 lbl_vflip:        'Otočit svisle',
                 lbl_hmirror:      'Zrcadlit vodorovně',
                 sec_image:        'Obraz',
@@ -591,6 +594,12 @@
                     adoptCameraLang(data.ui_language);
                     if (data.jpeg_quality !== undefined) document.getElementById('quality').value = data.jpeg_quality;
                     if (data.frame_size !== undefined) document.getElementById('framesize').value = data.frame_size;
+                    if (data.frame_size_pending === true) {
+                        var fp = document.getElementById('framesize_pending');
+                        var opt = document.querySelector('#framesize option[value="' + data.frame_size_configured + '"]');
+                        fp.style.display = 'block';
+                        if (opt) fp.textContent = T[lang].hint_framesize_pending + ': ' + opt.textContent;
+                    }
                     if (data.vflip !== undefined) document.getElementById('vflip').checked = (data.vflip === 1);
                     if (data.hmirror !== undefined) document.getElementById('hmirror').checked = (data.hmirror === 1);
                     if (data.brightness !== undefined) { document.getElementById('brightness').value = data.brightness; updateSliderValue('brightness'); }

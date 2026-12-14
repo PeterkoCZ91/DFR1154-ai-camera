@@ -627,6 +627,8 @@ a time.
 ## Backlog
 - [ ] **Security hardening:** Disable LAB_MODE, enforce HTTPS, remove hardcoded credentials
 - [ ] **FTP/WebDAV upload:** Auto-offload recordings to NAS/server
-- [ ] **Intercom:** Bidirectional audio (browser → ESP speaker)
+- [ ] **Intercom:** Bidirectional audio (browser → ESP speaker). One-way playback of a WAV or beep is done (`/speaker-play`, firmware 3.12.57); what is missing is live streaming from the browser.
+- [ ] **Speaker in the web GUI:** a Settings section with a beep button, volume slider and WAV upload; today the speaker is reachable only over HTTP.
+- [ ] **CSRF protection for POST endpoints** (`/speaker-*` included), core dump download over HTTP (needs a core dump partition, which cannot change over OTA), port the CamS3 items (config backup/restore, NTP without Telegram, `telegram_allowed_user_ids`).
 - [ ] **Deep sleep + PIR wakeup:** Battery/solar deployment
 - [ ] **Bluetooth Presence Locator:** BLE detection via separate ESP32

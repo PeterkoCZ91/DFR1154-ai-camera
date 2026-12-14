@@ -38,6 +38,8 @@ struct MotionDecodeStats {
     uint32_t tjpgd_ms;         // last tjpgd (jpg2rgb565 1/8) decode time, shadow-sampled
     uint32_t fallbacks;        // frames the DC decoder handed to tjpgd since boot
     uint32_t dc_frames;        // frames decoded by the DC decoder since boot
+    uint32_t fallback_ok;      // of `fallbacks`, frames tjpgd then decoded
+    uint32_t fallback_fail;    // of `fallbacks`, frames tjpgd also failed on (frame dropped)
     int32_t  shadow_luma_diff; // mean grey, DC minus tjpgd, on the last shadow sample
     // Why frames fell back (last failed frame); counts: [0] size mismatch, [1] unsupported,
     // [2] corrupt, [3] too big.

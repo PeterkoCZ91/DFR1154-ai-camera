@@ -148,3 +148,6 @@ unlock_*
 
 # Editors
 .idea/
+
+# Local announcement clips (language- and site-specific)
+audio/

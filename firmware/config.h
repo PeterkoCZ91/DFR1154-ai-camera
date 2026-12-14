@@ -24,6 +24,7 @@
 // build flag without updating this note — config and build must not disagree.
 // #define INCLUDE_TELEGRAM      // Telegram notifications — defined via platformio.ini
 #define INCLUDE_MQTT          // MQTT + Home Assistant discovery
+#define INCLUDE_SPEAKER       // I2S speaker output (MAX98357)
 #define INCLUDE_AUDIO         // I2S/PDM microphone + audio streaming
 #define INCLUDE_PERSON_DETECT // Edge Impulse YOLO-Pro Pico person detection
 #define INCLUDE_SD_RECORDING  // SD card AVI recording + auto-delete

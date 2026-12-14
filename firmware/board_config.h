@@ -13,8 +13,8 @@
 #define MIC_I2S_DATA    39
 
 // Speaker / Amplifier (I2S TX)
-#define SPK_I2S_BCLK    46
-#define SPK_I2S_LRC     45
+#define SPK_I2S_BCLK    45
+#define SPK_I2S_LRC     46
 #define SPK_I2S_DOUT    42
 
 // Status LED
