@@ -206,6 +206,42 @@ A detection that A12 would not notify about anyway (for example a low score or t
 
 **Guarding switches itself off** when someone legitimately arrives: a confirmed Nuki opening or the phone presence entity going from away to home (checked every 30 s; the baseline is taken when you arm, so arming while the phone still reads "home" does not disarm at once). A recognised resident does **not** disarm it: while armed, face unlock is blocked (one Telegram notice instead of an unlock) and no warning is played for a resident. Arm it again with `/st` when you leave.
 
+### Quick start
+
+You need A12 already running against your camera with its Telegram bot working (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`; commands are accepted only from that chat). The speaker is optional: without it you still get the Telegram alert.
+
+1. **Make the clip.** Any recording, 15 s at most, converted to the one format the camera accepts (mono, 16 bit, 16 kHz). Text-to-speech options are in [`SPEAKER.md`](SPEAKER.md#speaking-a-text-text-to-speech).
+
+   ```bash
+   ffmpeg -i my_message.mp3 -ar 16000 -ac 1 -c:a pcm_s16le first_contact.wav
+   ```
+
+2. **Put it where the container sees it.** The data directory (`A12_DATA_DIR`) is mounted as `/data`, so copy the file next to `config.env`.
+
+3. **Try the speaker without A12** (camera IP, not a `.local` name):
+
+   ```bash
+   curl -u admin:admin -X POST --data-binary @first_contact.wav \
+     "http://<camera-ip>/speaker-play?volume=80"
+   curl -u admin:admin http://<camera-ip>/speaker-status   # "played":1 afterwards
+   ```
+
+   Silence with `last_error: 0` usually means wrong I2S pins for your board, see [`SPEAKER.md`](SPEAKER.md#volume-and-the-speaker).
+
+4. **Add to `config.env`** and recreate the container (a plain restart does not reload `env_file`):
+
+   ```env
+   GUARD_SPEAKER_URL=http://<camera-ip>
+   GUARD_SPEAKER_USER=admin
+   GUARD_SPEAKER_PASSWORD=<camera web password>
+   GUARD_WAV_PATH=/data/first_contact.wav
+   GUARD_VOLUME=80
+   ```
+
+5. **Arm it.** Send `/st` in the Telegram chat; `/stav` shows the guard line ("Střežení: zapnuto"). Walk in front of the camera as someone A12 does not know: the clip plays and a Telegram message with a photo arrives. Send `/st` again to turn it off.
+
+Optional: for automatic disarming when you arrive home, set `FACE_UNLOCK_PRESENCE_ENTITY` to a Home Assistant `person` or `device_tracker` entity. A Nuki opening disarms by itself if the Nuki integration is configured. Without either, you disarm with `/st`.
+
 Configuration lives in `config.env` (`GUARD_SPEAKER_URL/USER/PASSWORD`, `GUARD_WAV_PATH`, `GUARD_VOLUME`, `GUARD_COOLDOWN_SECONDS`); see [`a12_system/DOCKER.md`](../a12_system/DOCKER.md#guard-mode-speaker-optional). Use the speaker's IP address in `GUARD_SPEAKER_URL` and reserve it in the router: `.local` names often do not resolve inside a container. Without a speaker the Telegram message is still sent. A speaker error or timeout never blocks detection.
 
 Guard mode does not touch the Nuki lock or its auto-lock; locking when you leave stays with Home Assistant/Nuki.
